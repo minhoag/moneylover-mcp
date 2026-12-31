@@ -217,7 +217,7 @@ export function createMoneyloverServer() {
 
   server.registerTool("update_budget",{
     title:"Update Budget",description:"Update one existing wallet-specific budget, retaining the existing gid, wallet/category, other fields, and using version+1. Requires last-read amount and version. Dry-run by default; verify exact result.",
-    inputSchema:{budgetId:z.string().min(1),expectedVersion:z.number().int().nonnegative(),expectedAmount:z.string(),amount:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional(),repeat:z.boolean().optional(),execute:z.boolean().optional().default(false)},
+    inputSchema:{budgetId:z.string().min(1),expectedVersion:z.number().int().nonnegative(),expectedAmount:z.string(),revisionSource:z.literal("last_acknowledged").optional(),expectedWalletId:z.string().optional(),expectedCategoryId:z.string().optional(),expectedStartDate:z.string().optional(),expectedEndDate:z.string().optional(),expectedRepeat:z.boolean().optional(),amount:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional(),repeat:z.boolean().optional(),execute:z.boolean().optional().default(false)},
   },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.updateBudget(payload)));}catch(error){return formatError(error);}});
 
   server.registerTool("get_categories", {

@@ -293,7 +293,7 @@ export class MobileMoneyloverClient {
       this._accounts=null;this._transactions=null;
       const balances=x=>x.map(w=>[w._id,String(w.balance)]).sort();
       const balancesUnchanged=JSON.stringify(balances(before))===JSON.stringify(balances(await this.getWallets()));
-      return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",expected:plan.expected,verification,balancesUnchanged};
+      return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",expected:plan.expected,verification,balancesUnchanged,...(verification.verified&&!pushFailed?{knownLastPushedRevision:0}:{})};
     }catch{return {status:"uncertain_not_retried",expected:plan.expected,message:"Fresh verification failed; inspect budget IDs before retry."};}
   }
 
@@ -310,11 +310,11 @@ export class MobileMoneyloverClient {
     if(input.execute!==true)return {status:"dry_run",before:plan.before,after:plan.after,item:plan.item};
     let pushFailed=false;try{await this.#pushTransactions([plan.item],"budget");}catch{pushFailed=true;}
     try{
-      const verification=verifyBudgetUpdate(await this.getBudgets(),plan.after);
+      const verification=verifyBudgetUpdate(await this.getBudgets(),plan.after,!pushFailed);
       this._accounts=null;this._transactions=null;
       const balances=x=>x.map(w=>[w._id,String(w.balance)]).sort();
       const balancesUnchanged=JSON.stringify(balances(before))===JSON.stringify(balances(await this.getWallets()));
-      return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",before:plan.before,after:plan.after,verification,balancesUnchanged};
+      return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",before:plan.before,after:plan.after,verification,balancesUnchanged,...(verification.verified&&!pushFailed?{knownLastPushedRevision:plan.after.version}:{})};
     }catch{return {status:"uncertain_not_retried",after:plan.after,message:"Fresh verification failed; no retry."};}
   }
 

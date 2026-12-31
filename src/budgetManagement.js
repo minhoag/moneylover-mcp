@@ -39,8 +39,19 @@ export function planBudgetUpdate(budgets,wallets,categories,input){
  if(matches.length!==1)throw Error('Expected one active budget ID');
  const row=matches[0],before=view(row);
  if(Object.keys(row).some(k=>!budgetFields.has(k)&&hasValue(row[k])))throw Error('Unknown nonempty budget fields; refuse lossy update');
- if(!before.id||!before.walletId||!before.categoryId||!validDay(before.startDate)||!validDay(before.endDate)||typeof before.repeat!=='boolean'||!Number.isInteger(before.version)||before.version<0)throw Error('Existing budget fields or revision not verified');
- if(before.version!==input.expectedVersion||String(before.amount)!==String(input.expectedAmount))throw Error('Budget changed since selection');
+ if(!before.id||!before.walletId||!before.categoryId||!validDay(before.startDate)||!validDay(before.endDate)||typeof before.repeat!=='boolean')throw Error('Existing budget fields not verified');
+ if(!Number.isInteger(before.version)){
+   // Both live Android budget pulls omit revision. Only a caller with a
+   // previously acknowledged revision and the full unchanged snapshot may
+   // supply it; never invent a revision for budgets created elsewhere.
+   if(before.version!==undefined&&before.version!==null)throw Error('Unrecognized budget revision');
+   if(input.revisionSource!=='last_acknowledged'||!Number.isInteger(input.expectedVersion)||input.expectedVersion<0||
+     input.expectedWalletId!==before.walletId||input.expectedCategoryId!==before.categoryId||
+     input.expectedStartDate!==before.startDate||input.expectedEndDate!==before.endDate||input.expectedRepeat!==before.repeat)
+     throw Error('Budget pull omits revision; provide last acknowledged version and exact full prior snapshot');
+   before.version=input.expectedVersion;
+ }
+ if(before.version<0||before.version!==input.expectedVersion||String(before.amount)!==String(input.expectedAmount))throw Error('Budget changed since selection');
  if(!wallets.some(w=>id(w)===before.walletId&&!w.isDelete&&!w.archived))throw Error('Current wallet is not an active wallet');
  if(!categories.some(c=>id(c)===before.categoryId&&id(c.account)===before.walletId&&!c.isDelete&&Number(c.type)===2))throw Error('Current category not verified in budget wallet');
  if(input.amount===undefined&&input.startDate===undefined&&input.endDate===undefined&&input.repeat===undefined)throw Error('Provide one changed field');
@@ -51,4 +62,9 @@ export function planBudgetUpdate(budgets,wallets,categories,input){
  after.version=before.version+1;
  return {before,after,item:{a:after.amount,ac:after.walletId,c:after.categoryId,sd:after.startDate,ed:after.endDate,f:2,gid:after.id,rp:after.repeat,version:after.version}};
 }
-export function verifyBudgetUpdate(budgets,expected){const v=verifyBudgetCreate(budgets,expected);return {...v,verified:v.verified&&v.budget?.version===expected.version};}
+export function verifyBudgetUpdate(budgets,expected,pushAcknowledged=false){
+ const v=verifyBudgetCreate(budgets,expected);
+ const revisionReturned=v.budget?.version!==undefined&&v.budget?.version!==null;
+ const revisionReadback=revisionReturned&&v.budget.version===expected.version;
+ return {...v,revisionReadback,revisionAcknowledged:pushAcknowledged,verified:v.verified&&(revisionReadback||(!revisionReturned&&pushAcknowledged))};
+}

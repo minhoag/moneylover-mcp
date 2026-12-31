@@ -60,3 +60,15 @@ test('mobile update budget submits exactly one item and verifies revision',async
  };
  try{const c=new MobileMoneyloverClient('mock',{client:'mock'});const input={budgetId:'budget-1',expectedAmount:'2800000',expectedVersion:0,amount:'3000000'};assert.equal((await c.updateBudget(input)).status,'dry_run');assert.equal(pushed,0);assert.equal((await c.updateBudget({...input,execute:true})).status,'verified');assert.equal(pushed,1);assert.equal(rows[1].a,1000000);}finally{globalThis.fetch=old;}
 });
+test('live pull omits version: require acknowledged revision + exact scope and date snapshot; verify only with ack',()=>{
+ const row={_id:'b1',account:{_id:'w'},category:'c',amount:2800000,start_date:'2027-01-01T00:00:00.000Z',end_date:'2027-01-31T00:00:00.000Z',isRepeat:false,isDelete:false};
+ const input={budgetId:'b1',expectedAmount:'2800000',expectedVersion:1,amount:'3000000'};
+ assert.throws(()=>planBudgetUpdate([row],ws,cs,input),/omits revision/);
+ const evidence={revisionSource:'last_acknowledged',expectedWalletId:'w',expectedCategoryId:'c',expectedStartDate:'2027-01-01',expectedEndDate:'2027-01-31',expectedRepeat:false};
+ const plan=planBudgetUpdate([row],ws,cs,{...input,...evidence});
+ assert.equal(plan.item.version,2);
+ assert.equal(verifyBudgetUpdate([{...row,amount:3000000}],plan.after,false).verified,false);
+ const v=verifyBudgetUpdate([{...row,amount:3000000}],plan.after,true);
+ assert.equal(v.verified,true);assert.equal(v.revisionReadback,false);assert.equal(v.revisionAcknowledged,true);
+ assert.throws(()=>planBudgetUpdate([row],ws,cs,{...input,...evidence,expectedRepeat:true}),/omits revision/);
+});
