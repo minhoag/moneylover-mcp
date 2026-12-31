@@ -122,3 +122,13 @@ test("unknown category is rejected instead of pushed", async () => {
     /Unknown category/,
   );
 });
+test("getBudgets only pulls the documented endpoint and omits deleted rows",async()=>{
+  const original=globalThis.fetch;const calls=[];
+  globalThis.fetch=async(url,opts)=>{calls.push({url,method:opts.method,body:JSON.parse(opts.body)});return {ok:true,status:200,text:async()=>JSON.stringify({status:true,data:[{_id:"b1",amount:200},{_id:"b2",isDelete:true}]})}};
+  try{assert.deepEqual(await client().getBudgets(),[{_id:"b1",amount:200}]);assert.equal(calls.length,1);assert.ok(calls[0].url.endsWith("/sync/pull/budget/v2"));assert.equal(calls[0].method,"POST");assert.equal(calls[0].body.last_update,0);assert.equal(calls[0].body.limit,300);}finally{globalThis.fetch=original;}
+});
+test("getWallets does not count an unclassified mobile notification as a posted expense",async()=>{
+const previous=transactions;
+try{transactions=[...previous,{_id:"notice1",account:{_id:"bank"},category:null,source:"mobile_notification",amount:250,note:"pending notification",isDelete:false}];const w=(await client().getWallets())[0];const base=previous.filter(r=>!r.isDelete).reduce((s,r)=>s+(r.category.type===1?1:-1)*r.amount,0);assert.equal(w.balance,base);assert.equal(w.pendingNotifications,1);}
+finally{transactions=previous;}
+});

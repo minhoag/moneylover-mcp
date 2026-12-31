@@ -17,6 +17,12 @@
 // it via MONEYLOVER_MOBILE_CLIENT / MONEYLOVER_MOBILE_SECRET.
 import { randomUUID } from "node:crypto";
 import { MoneyloverApiError } from "./moneyloverClient.js";
+import { planUpdate, verifyUpdate } from "./updateTransaction.js";
+import { planSnapshot, verifySnapshot, planTransferSnapshot, verifyTransferSnapshot } from "./reconcileSnapshot.js";
+import { planWalletExclusion, verifyWalletExclusion, walletPublic, includedTotals } from "./walletSettings.js";
+import { categoryCatalog, planCreate, planEdit, verifyCategoryRows, verifyCategoryLabel, categoryPlanSummary, planDuplicateLabelRemoval, verifyDuplicateLabelRemoval, findAutoLabel, adoptAutoLabel } from "./categoryManagement.js";
+import {planBatchRetag,verifyBatchRetag} from "./batchRetag.js";
+import {planBudgetCreate,verifyBudgetCreate} from "./budgetManagement.js";
 
 const OAUTH_URL = "https://oauth.moneylover.me";
 const REVO_BASE_URL = "https://revoapi.moneylover.me/api";
@@ -138,7 +144,7 @@ export class MobileMoneyloverClient {
       dataformat: "json",
       platform: "1",
       appversion: APP_VERSION,
-      "User-Agent": "okhttp/4.12.0",
+      "User-Agent": "MoneyLover-Personal-Finance-MCP/1.0",
       Accept: "application/json",
     };
     if (token) headers.Authorization = `Bearer ${token}`;
@@ -247,16 +253,48 @@ export class MobileMoneyloverClient {
       this.#pullTransactions(),
     ]);
     const balances = new Map();
+    const pending = new Map();
     for (const t of transactions) {
       if (t?.isDelete) continue;
       const accountId = t?.account?._id;
       if (!accountId) continue;
-      const signed = t?.category?.type === 1 ? Number(t.amount) : -Number(t.amount);
+      // Uncategorized mobile notifications are inbox suggestions, not booked
+      // expenses. A categorized manual row may already represent the charge.
+      if (!t.category && t.source === "mobile_notification") {
+        pending.set(accountId, (pending.get(accountId) ?? 0) + 1);
+        continue;
+      }
+      if (![1,2].includes(Number(t?.category?.type))) {
+        throw new MoneyloverApiError("Unclassified ledger transaction; reconcile before calculating wallet balance", {code:"UNCLASSIFIED_TRANSACTION"});
+      }
+      const signed = Number(t.category.type) === 1 ? Number(t.amount) : -Number(t.amount);
       balances.set(accountId, (balances.get(accountId) ?? 0) + signed);
     }
     return accounts
       .filter((a) => !a?.isDelete)
-      .map((a) => ({ ...a, balance: balances.get(a._id) ?? 0 }));
+      .map((a) => ({ ...a, balance: balances.get(a._id) ?? 0, ...(pending.has(a._id)?{pendingNotifications:pending.get(a._id)}:{}) }));
+  }
+
+  // Read-only mobile budget sync endpoint documented by moneylover-kit.
+  async getBudgets() {
+    return (await this.#pullAll("/sync/pull/budget/v2")).filter(b=>!b?.isDelete);
+  }
+
+  async createBudget(input) {
+    this._accounts=null;this._categories=null;this._transactions=null;
+    const before=await this.getWallets();
+    const plan=planBudgetCreate(await this.getBudgets(),before,await this.getCategories(input.walletId),input);
+    if(plan.existing)return {status:"already_exists",budget:plan.existing};
+    if(input.execute!==true)return {status:"dry_run",expected:plan.expected,item:plan.item};
+    let pushFailed=false;
+    try{await this.#pushTransactions([plan.item],"budget");}catch{pushFailed=true;}
+    try{
+      const verification=verifyBudgetCreate(await this.getBudgets(),plan.expected);
+      this._accounts=null;this._transactions=null;
+      const balances=x=>x.map(w=>[w._id,String(w.balance)]).sort();
+      const balancesUnchanged=JSON.stringify(balances(before))===JSON.stringify(balances(await this.getWallets()));
+      return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",expected:plan.expected,verification,balancesUnchanged};
+    }catch{return {status:"uncertain_not_retried",expected:plan.expected,message:"Fresh verification failed; inspect budget IDs before retry."};}
   }
 
   async getCategories(walletId) {
@@ -265,6 +303,67 @@ export class MobileMoneyloverClient {
     return categories.filter(
       (c) => !c?.isDelete && (c?.account === walletId || c?.account?._id === walletId),
     );
+  }
+
+  // Mobile category inventory includes the global label hierarchy and the
+  // wallet-local IDs actually referenced by transactions.
+  async getCategoryInventory() {
+    const accounts=(await this.#pullAccounts()).filter(w=>!w.isDelete);
+    const categories=(await this.#pullCategories()).filter(c=>!c.isDelete);
+    const labels=(await this.#pullAll("/sync/pull/label")).filter(l=>!l.isDelete);
+    return {accounts,categories,labels};
+  }
+
+  async getCategoryCatalog() { return categoryCatalog(await this.getCategoryInventory()); }
+
+  async manageCategory(params, operation) {
+    this._accounts=null;this._categories=null;
+    const inv=await this.getCategoryInventory();
+    let plan=operation==="create"?planCreate(inv,params):planEdit(inv,params);
+    let summary=categoryPlanSummary(plan);
+    if(plan.unchanged)return {status:"already_current",...summary};
+    if(params.execute!==true)return {status:"dry_run",...summary};
+    // Two backend layers, NOT atomic. Verify category rows before touching
+    // the label; never auto-retry a partially applied or ambiguous push.
+    let categoryError=false;
+    try{await this.#pushTransactions(plan.categoryItems,"category/v2");}catch{categoryError=true;}
+    try{
+      this._categories=null;
+      const afterCategory=await this.getCategoryInventory();
+      if(!verifyCategoryRows(afterCategory,plan))
+        return {status:"uncertain_not_retried",stage:"categories",...summary,message:"Could not verify all category rows; label not pushed."};
+      // The Android server may have already created a global root label.
+      // Adopt it rather than creating a second one.
+      if(operation==="create"){
+        let autoLabel=findAutoLabel(afterCategory,plan);
+        // Account sync may synthesize the label shortly after wallet rows
+        // become visible. Read the label layer once more before a create.
+        if(!autoLabel){
+          const refreshed=await this.getCategoryInventory();
+          if(!verifyCategoryRows(refreshed,plan))
+            return {status:"uncertain_not_retried",stage:"categories",...summary,message:"Category rows changed before label write."};
+          autoLabel=findAutoLabel(refreshed,plan);
+        }
+        if(autoLabel){plan=adoptAutoLabel(plan,autoLabel);summary=categoryPlanSummary(plan);}
+      }
+    }catch{return {status:"uncertain_not_retried",stage:"categories",...summary,message:"Category read-back failed; label not pushed."};}
+    let labelError=false;
+    try{await this.#pushTransactions([plan.labelItem],"label");}catch{labelError=true;}
+    try{
+      this._categories=null;
+      const after=await this.getCategoryInventory();
+      if(!verifyCategoryRows(after,plan)||!verifyCategoryLabel(after,plan))
+        return {status:"uncertain_not_retried",stage:"label",...summary,message:"Review both layers before retrying."};
+      return {status:categoryError||labelError?"verified_after_error":"verified",...summary};
+    }catch{return {status:"uncertain_not_retried",stage:"label",...summary,message:"Final read-back failed; inspect before retrying."};}
+  }
+
+  async removeDuplicateCategoryLabel(params){
+    this._accounts=null;this._categories=null;this._transactions=null;
+    const p=planDuplicateLabelRemoval(await this.getCategoryInventory(),params.keepLabelId,params.duplicateLabelId,await this.#pullTransactions());
+    if(params.execute!==true)return {status:"dry_run",keepLabelId:p.keepId,duplicateLabelId:p.duplicateId,categoryCount:p.beforeRows.length};
+    let pushFailed=false;try{await this.#pushTransactions([p.item],"label")}catch{pushFailed=true;}
+    try{this._categories=null;const ok=verifyDuplicateLabelRemoval(await this.getCategoryInventory(),p);return {status:ok?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",keepLabelId:p.keepId,duplicateLabelId:p.duplicateId,categoryCount:p.beforeRows.length};}catch{return {status:"uncertain_not_retried",keepLabelId:p.keepId,duplicateLabelId:p.duplicateId};}
   }
 
   async getTransactions(walletId, startDate, endDate) {
@@ -342,6 +441,126 @@ export class MobileMoneyloverClient {
     return found;
   }
 
+  // Partial update at the MCP boundary, full replace at Android sync boundary.
+  // Existing gid remains unchanged. A dry-run never calls the push endpoint.
+  async updateTransaction(params) {
+    const gid = ensureString(params.transactionId, "transactionId");
+    const walletId = ensureString(params.walletId, "walletId");
+    this._transactions = null;
+    const existing = (await this.#pullTransactions()).find(t => t?._id === gid && !t.isDelete);
+    if (!existing || existing.account?._id !== walletId)
+      throw new MoneyloverApiError("Active transaction not found in specified wallet", {code:"NOT_FOUND"});
+    if (params.expected) {
+      const e = params.expected;
+      if (String(existing.amount) !== String(e.amount) ||
+          existing.displayDate?.slice(0,10) !== e.date ||
+          (existing.note ?? "") !== e.note ||
+          existing.category?._id !== e.categoryId ||
+          (e.excludeReport !== undefined && Boolean(existing.exclude_report) !== e.excludeReport))
+        throw new MoneyloverApiError("Transaction changed since selection; read it again", {code:"CONFLICT"});
+    }
+    const current = await this.#resolveCategory(walletId, existing.category?._id);
+    const target = params.categoryId === undefined ? current : await this.#resolveCategory(walletId, params.categoryId);
+    const plan = planUpdate(existing, current, target, params);
+    const summary = {before:plan.before,after:plan.after};
+    if (!plan.changed) return {status:"already_current", ...summary};
+    if (params.execute !== true) return {status:"dry_run", ...summary};
+    let pushFailed = false;
+    try { await this.#pushTransactions([plan.item]); }
+    catch { pushFailed = true; } // Never retry a mutation after an ambiguous answer.
+    try {
+      this._transactions = null;
+      const rows = await this.#pullTransactions();
+      const found = rows.find(t => t?._id === gid);
+      if (verifyUpdate(found, plan)) return {status:pushFailed?"verified_after_error":"verified",...summary};
+      return {status:"uncertain_not_retried",...summary,message:"Read-back did not match the complete expected row; review before any retry."};
+    } catch {
+      return {status:"uncertain_not_retried",...summary,message:"Read-back failed; inspect the transaction before retrying."};
+    }
+  }
+
+  // Replaces one excluded balance snapshot with its underlying real bank
+  // statement entries. All balance and duplicate checks precede the sync push.
+  async reconcileSnapshot(params) {
+    this._transactions = null;
+    const rows = await this.#pullTransactions();
+    const categories = await this.getCategories(params.walletId);
+    const plan = planSnapshot(rows, categories, params);
+    const summary = {opening:plan.opening.after,entries:plan.created.map(x=>x.expected),expectedBalance:plan.balance};
+    if (params.execute !== true) return {status:"dry_run",...summary};
+    let pushFailed=false;
+    try {await this.#pushTransactions(plan.items);} catch {pushFailed=true;}
+    try {
+      this._transactions=null;
+      const verified=verifySnapshot(await this.#pullTransactions(),plan);
+      return {status:verified.verified?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",...summary,verification:verified};
+    }catch{
+      return {status:"uncertain_not_retried",...summary,message:"Fresh read-back failed; inspect IDs before considering recovery."};
+    }
+  }
+
+  async reconcileTransferSnapshot(params) {
+    this._transactions=null;
+    const rows=await this.#pullTransactions();
+    const sourceCats=await this.getCategories(params.sourceWalletId);
+    const destCats=await this.getCategories(params.walletId);
+    const p=planTransferSnapshot(rows,sourceCats,destCats,params);
+    const summary={outgoing:p.source.after,opening:p.dest.opening.after,incoming:p.dest.created[0].expected,expectedSourceBalance:p.expectedSourceBalance,expectedDestinationBalance:p.dest.balance};
+    if(params.execute!==true)return {status:"dry_run",...summary};
+    let pushFailed=false;
+    try{await this.#pushTransactions(p.items)}catch{pushFailed=true;}
+    try{
+      this._transactions=null;
+      const verification=verifyTransferSnapshot(await this.#pullTransactions(),p);
+      return {status:verification.verified?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",...summary,verification};
+    }catch{return {status:"uncertain_not_retried",...summary,message:"Fresh verification failed; inspect existing IDs before considering recovery."};}
+  }
+
+  async setWalletExcludeTotal(params) {
+    this._accounts=null;this._transactions=null;
+    const wallets=await this.getWallets();
+    const w=wallets.find(x=>x._id===params.walletId);
+    const plan=planWalletExclusion(w,params);
+    const summary={before:walletPublic(plan.before),after:walletPublic(plan.after)};
+    if(!plan.changed)return {status:"already_current",...summary};
+    if(params.execute!==true)return {status:"dry_run",...summary};
+    let pushFailed=false;
+    try{await this.#pushTransactions([plan.item],"account");}catch{pushFailed=true;}
+    try{
+      this._accounts=null;this._transactions=null;
+      const walletsAfter=await this.getWallets();
+      const found=walletsAfter.find(x=>x._id===params.walletId);
+      const verified=verifyWalletExclusion(found,plan);
+      // Also ensure the operation didn't change another wallet or any balance.
+      const restBefore=wallets.filter(x=>x._id!==params.walletId).map(x=>[x._id,x.name,String(x.balance),Boolean(x.exclude_total)]).sort();
+      const restAfter=walletsAfter.filter(x=>x._id!==params.walletId).map(x=>[x._id,x.name,String(x.balance),Boolean(x.exclude_total)]).sort();
+      if(!verified||JSON.stringify(restBefore)!==JSON.stringify(restAfter))return {status:"uncertain_not_retried",...summary,message:"Full wallet read-back did not match; inspect before retrying."};
+      return {status:pushFailed?"verified_after_error":"verified",...summary,...includedTotals(walletsAfter)};
+    }catch{return {status:"uncertain_not_retried",...summary,message:"Fresh verification failed; inspect before retrying."};}
+  }
+
+  async batchRetag(params){
+    this._accounts=null;this._transactions=null;this._categories=null;
+    const wallets=await this.getWallets();
+    const rows=await this.#pullTransactions();
+    const categories=new Map();
+    for(const walletId of new Set(params.updates.map(x=>x.walletId)))categories.set(walletId,await this.getCategories(walletId));
+    const plan=planBatchRetag(rows,categories,params.updates);
+    const summary={updates:plan.plans.map(p=>({before:p.before,after:p.after})),count:plan.items.length};
+    if(!plan.items.length)return {status:"already_current",...summary};
+    if(params.execute!==true)return {status:"dry_run",...summary};
+    let pushFailed=false;
+    try{await this.#pushTransactions(plan.items)}catch{pushFailed=true;}
+    try{
+      this._transactions=null;
+      const fresh=await this.#pullTransactions();
+      const verification=verifyBatchRetag(fresh,plan);
+      const balanceSnapshot=x=>x.map(w=>[w._id,String(w.balance)]).sort();
+      const balancesUnchanged=JSON.stringify(balanceSnapshot(wallets))===JSON.stringify(balanceSnapshot(await this.getWallets()));
+      return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",count:plan.items.length,verification,balancesUnchanged};
+    }catch{return {status:"uncertain_not_retried",count:plan.items.length,message:"Fresh verification failed; inspect IDs before retrying."};}
+  }
+
   // Delete by pushing the same short-form object with the delete flag
   // (f: 3) and the existing gid, then verify it is gone or marked
   // deleted on read-back.
@@ -382,16 +601,19 @@ export class MobileMoneyloverClient {
     return { deleted: gid };
   }
 
-  async #pushTransactions(items) {
-    const response = await fetch(`${REVO_BASE_URL}/sync/push/transaction/v2`, {
+  async #pushTransactions(items, kind = "transaction/v2") {
+    if (!["transaction/v2", "account", "category/v2", "label", "budget"].includes(kind)) throw new Error("Unsupported sync kind");
+    const writeAppVersion=kind==="budget"?"7158":APP_VERSION;
+    const response = await fetch(`${REVO_BASE_URL}/sync/push/${kind}`, {
       method: "POST",
       headers: {
         ...MobileMoneyloverClient.#appHeaders(this.client, this.token),
+        appversion:writeAppVersion,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
         data: JSON.stringify({ d: items }),
-        av: Number(APP_VERSION),
+        av: Number(writeAppVersion),
         pl: 1,
       }),
       signal: AbortSignal.timeout(this.timeoutMs),

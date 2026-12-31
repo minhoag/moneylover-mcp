@@ -95,30 +95,12 @@ async function resolveToken(explicitToken) {
 // up. An explicit token argument keeps the old web behaviour, since a
 // caller-supplied token is a web token.
 async function runWithClient(explicitToken, fn) {
-  if (explicitToken || process.env.MONEYLOVER_TOKEN) {
-    return runWithWebClient(explicitToken, fn);
-  }
+  if (explicitToken || process.env.MONEYLOVER_TOKEN) throw new Error("This configured integration accepts the cached Android session only");
   const mobile = mobileClientCredentials();
   const creds = envCredentials();
   const email = creds?.email ?? process.env.EMAIL;
-  if (mobile && email) {
-    try {
-      return await runWithMobileClient(mobile, creds, email, fn);
-    } catch (error) {
-      // Fall through to the web backend only when it could plausibly
-      // succeed: no credentials for web login means nothing to fall
-      // back to, so surface the mobile error. A mobile write that may
-      // already have landed (unverified/rejected push) or a request
-      // error (unknown category, not found) must never be retried on
-      // the web backend, or it could duplicate the transaction.
-      const noFallback = [
-        "PUSH_NOT_VERIFIED", "PUSH_REJECTED", "DELETE_NOT_VERIFIED",
-        "UNKNOWN_CATEGORY", "NOT_FOUND",
-      ];
-      if (!creds || noFallback.includes(error?.code)) throw error;
-    }
-  }
-  return runWithWebClient(explicitToken, fn);
+  if (!mobile || !email) throw new Error("Android client and account configuration required");
+  return runWithMobileClient(mobile, creds, email, fn);
 }
 
 async function runWithMobileClient(mobile, creds, email, fn) {
@@ -165,7 +147,7 @@ async function runWithWebClient(explicitToken, fn) {
 
 const formatSuccess = (data) => ({
   content: [{ type: "text", text: JSON.stringify(data ?? {}, null, 2) }],
-  structuredContent: data ?? {},
+  structuredContent: Array.isArray(data) ? { items: data } : (data ?? {}),
 });
 const formatError = (error) => ({
   content: [{ type: "text", text: `Error: ${error.message}` }],
@@ -194,9 +176,7 @@ export function createMoneyloverServer() {
         await writeCachedMobileTokens(email, tokens);
         return formatSuccess({ ok: true, backend: "mobile", note: "Mobile token cached locally; subsequent calls can omit the token when EMAIL is set." });
       }
-      const token = await MoneyloverClient.getToken(email, password);
-      await writeCachedToken(email, token);
-      return formatSuccess({ ok: true, backend: "web", note: "Token cached locally; subsequent calls can omit the token when EMAIL is set." });
+      throw new Error("Android OAuth client credentials are required for this integration");
     } catch (error) {
       return formatError(error);
     }
@@ -225,6 +205,15 @@ export function createMoneyloverServer() {
       return formatError(error);
     }
   });
+
+  server.registerTool("get_budgets",{
+    title:"Get Budgets",description:"Read existing Money Lover budgets via the authorized mobile backend. No writes.",inputSchema:{},
+  },async()=>{try{return formatSuccess(await runWithClient(undefined,c=>c.getBudgets()));}catch(error){return formatError(error);}});
+
+  server.registerTool("create_budget",{
+    title:"Create Budget",description:"Create one approved wallet-specific expense budget via Android budget sync. Dry-run by default; exact duplicate check and read-back required. All-wallet scope not yet verified.",
+    inputSchema:{walletId:z.string().min(1),categoryId:z.string().min(1),amount:z.string(),startDate:z.string(),endDate:z.string(),repeat:z.boolean().default(false),execute:z.boolean().optional().default(false)},
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.createBudget(payload)));}catch(error){return formatError(error);}});
 
   server.registerTool("get_categories", {
     title: "Get Categories",
@@ -282,6 +271,86 @@ export function createMoneyloverServer() {
       return formatError(error);
     }
   });
+
+  server.registerTool("update_transaction", {
+    title: "Update Transaction",
+    description: "Correct an existing ordinary income/expense by its transaction and wallet IDs. Omitted fields stay unchanged, linked debts/transfers and unsupported full-row fields are refused. Defaults to dry-run. Set execute=true only for a real user-authorized correction. The original ID is preserved and the full row is read back; uncertain results must not be retried blindly.",
+    inputSchema: {
+      walletId: z.string().min(1),
+      transactionId: z.string().min(1),
+      categoryId: z.string().min(1).optional(),
+      amount: z.union([z.string(), z.number()]).optional(),
+      note: z.string().min(1).optional(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      excludeReport: z.boolean().optional(),
+      expected: z.object({amount:z.string(),date:z.string(),categoryId:z.string(),note:z.string(),excludeReport:z.boolean().optional()}).optional(),
+      execute: z.boolean().optional().default(false),
+    },
+  }, async (payload) => {
+    try {
+      return formatSuccess(await runWithClient(undefined, (c) => c.updateTransaction(payload)));
+    } catch (error) { return formatError(error); }
+  });
+
+  server.registerTool("reconcile_snapshot", {
+    title:"Reconcile a wallet opening snapshot",
+    description:"Replace one excluded opening balance with verified historical bank-statement entries, preserving the confirmed final wallet balance. Requires an exact current wallet ID list, original snapshot, and all real entries. Dry-run by default; explicit user approval is needed before execute=true. No blind retry.",
+    inputSchema:{
+      walletId:z.string().min(1),openingId:z.string().min(1),expectedIds:z.array(z.string()).min(1),
+      expectedOpeningAmount:z.string(),expectedOpeningNote:z.string(),
+      openingDate:z.string(),openingAmount:z.string(),openingNote:z.string(),
+      expectedFinalBalance:z.string(),
+      entries:z.array(z.object({date:z.string(),categoryId:z.string(),type:z.union([z.literal(1),z.literal(2)]),amount:z.string(),note:z.string(),excludeReport:z.boolean()})).min(1).max(40),
+      execute:z.boolean().optional().default(false),
+    },
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.reconcileSnapshot(payload)));}catch(error){return formatError(error);}});
+
+  server.registerTool("reconcile_transfer_snapshot",{
+    title:"Reconcile existing cash transfer and destination opening snapshot",
+    description:"Recategorize an existing verified excluded outgoing transfer and split a confirmed destination opening snapshot into its actual initial balance and one matching excluded incoming transaction. Both wallet balances must stay unchanged. No native linkage is fabricated. Defaults to dry-run; run only for user-approved real transfers.",
+    inputSchema:{
+      sourceWalletId:z.string(),sourceTransactionId:z.string(),expectedSourceNote:z.string(),expectedSourceBalance:z.string(),
+      walletId:z.string(),openingId:z.string(),expectedIds:z.array(z.string()),expectedOpeningAmount:z.string(),expectedOpeningNote:z.string(),
+      openingDate:z.string(),openingAmount:z.string(),openingNote:z.string(),expectedFinalBalance:z.string(),
+      transferAmount:z.string(),transferDate:z.string(),incomingNote:z.string(),execute:z.boolean().optional().default(false),
+    },
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.reconcileTransferSnapshot(payload)));}catch(error){return formatError(error);}});
+
+  server.registerTool("set_wallet_exclude_total", {
+    title:"Set wallet exclusion from total balance",
+    description:"Set only whether a named wallet is included in total balance, preserving its balance, ID, currency, wallet type, savings metadata and other settings. Defaults to dry-run. User must authorize before execute=true.",
+    inputSchema:{walletId:z.string(),walletName:z.string(),expectedBalance:z.string(),excludeTotal:z.boolean(),execute:z.boolean().optional().default(false)},
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.setWalletExcludeTotal(payload)));}catch(error){return formatError(error);}});
+
+  server.registerTool("get_category_catalog",{
+    title:"List global category groups, their wallet scopes, parents and verified icon codes",
+    description:"Read the Android wallet-category and label layers; includes income/expense groups, nested groups, wallet-specific instances, and existing icon codes.",
+    inputSchema:{},
+  },async()=>{try{return formatSuccess(await runWithClient(undefined,c=>c.getCategoryCatalog()));}catch(error){return formatError(error);}});
+
+  server.registerTool("create_category",{
+    title:"Create a custom category with specified scope",
+    description:"Create one custom category across explicit active normal wallet IDs and its global label. Uses an existing verified icon code; optional parent label ID must exist in all requested wallets. Checks duplicates across the entire account. Dry-run by default; create only on specific user authorization.",
+    inputSchema:{name:z.string().min(1),type:z.union([z.literal(1),z.literal(2)]),icon:z.string().min(1),walletIds:z.array(z.string()).min(1),parentLabelId:z.string().optional(),execute:z.boolean().optional().default(false)},
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.manageCategory(payload,"create")));}catch(error){return formatError(error);}});
+
+  server.registerTool("update_category",{
+    title:"Rename or change icon of a custom group",
+    description:"Edit one exact label ID and all associated wallet-specific category rows. Preserves IDs, type, parent, scope and transaction associations. System-defined groups or unsupported fields are refused. Dry-run by default; explicit user approval required before execute=true.",
+    inputSchema:{labelId:z.string().min(1),expectedName:z.string(),expectedIcon:z.string(),name:z.string().optional(),icon:z.string().optional(),execute:z.boolean().optional().default(false)},
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.manageCategory(payload,"edit")));}catch(error){return formatError(error);}});
+
+  server.registerTool("batch_retag_transactions",{
+    title:"Batch reclassify existing transactions",
+    description:"Change category and optionally note for user-authorized ordinary transactions, preserving amount, date, ID, other fields and all wallet balances. Requires exact current snapshots and wallet-specific target category IDs. Dry-run by default. Excluded transactions require separate reconciliation. Verify all rows and never retry uncertain writes.",
+    inputSchema:{updates:z.array(z.object({walletId:z.string(),transactionId:z.string(),expectedAmount:z.string(),expectedDate:z.string(),expectedNote:z.string(),expectedCategoryId:z.string(),categoryId:z.string(),note:z.string().min(1).optional()})).min(1).max(60),execute:z.boolean().optional().default(false)},
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.batchRetag(payload)));}catch(error){return formatError(error);}});
+
+  server.registerTool("remove_duplicate_category_label",{
+    title:"Remove a redundant category label only",
+    description:"Repair two custom labels with identical unused wallet category IDs, name, icon, scope and type. The keep label must match all category parent links; the duplicate cannot have children or any linked transactions. Does not delete category rows. Dry-run by default; authorized cleanup only.",
+    inputSchema:{keepLabelId:z.string(),duplicateLabelId:z.string(),execute:z.boolean().optional().default(false)},
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.removeDuplicateCategoryLabel(payload)));}catch(error){return formatError(error);}});
 
   server.registerTool("delete_transaction", {
     title: "Delete Transaction",

@@ -12,7 +12,7 @@
   "name": "moneylover-mcp",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test test/client.test.mjs test/mobileClient.test.mjs"
+    "test": "node --test test/client.test.mjs test/mobileClient.test.mjs test/updateTransaction.test.mjs test/reconcileSnapshot.test.mjs test/walletSettings.test.mjs test/categoryManagement.test.mjs test/batchRetag.test.mjs test/budgetManagement.test.mjs"
   },
   "type": "module",
   "version": "0.1.0"
