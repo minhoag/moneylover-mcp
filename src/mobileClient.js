@@ -280,6 +280,9 @@ export class MobileMoneyloverClient {
     return (await this.#pullAll("/sync/pull/budget/v2")).filter(b=>!b?.isDelete);
   }
 
+  // Global/label budgets are a distinct resource from per-wallet budgets.
+  async getLabelBudgets() { return (await this.#pullAll("/sync/pull/budget-label")).filter(b=>!b?.isDelete); }
+
   async createBudget(input) {
     this._accounts=null;this._categories=null;this._transactions=null;
     const before=await this.getWallets();

@@ -72,3 +72,8 @@ test('live pull omits version: require acknowledged revision + exact scope and d
  assert.equal(v.verified,true);assert.equal(v.revisionReadback,false);assert.equal(v.revisionAcknowledged,true);
  assert.throws(()=>planBudgetUpdate([row],ws,cs,{...input,...evidence,expectedRepeat:true}),/omits revision/);
 });
+test('global budget get uses distinct label endpoint only',async()=>{
+ const old=globalThis.fetch;let calls=[];
+ globalThis.fetch=async(url,opts)=>{calls.push(url);assert.equal(opts.method,'POST');return {ok:true,status:200,text:async()=>JSON.stringify({status:true,data:[{_id:'label-budget'},{_id:'deleted',isDelete:true}]})}};
+ try{const c=new MobileMoneyloverClient('mock',{client:'mock'});assert.deepEqual(await c.getLabelBudgets(),[{_id:'label-budget'}]);assert.equal(calls.length,1);assert.ok(calls[0].endsWith('/sync/pull/budget-label'));}finally{globalThis.fetch=old;}
+});

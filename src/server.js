@@ -210,6 +210,10 @@ export function createMoneyloverServer() {
     title:"Get Budgets",description:"Read existing Money Lover budgets via the authorized mobile backend. No writes.",inputSchema:{},
   },async()=>{try{return formatSuccess(await runWithClient(undefined,c=>c.getBudgets()));}catch(error){return formatError(error);}});
 
+  server.registerTool("get_label_budgets",{
+    title:"Get Global Budgets",description:"List budgets scoped to labels / total wallets via authorized Android read endpoint.",inputSchema:{},
+  },async()=>{try{return formatSuccess(await runWithClient(undefined,c=>c.getLabelBudgets()));}catch(error){return formatError(error);}});
+
   server.registerTool("create_budget",{
     title:"Create Budget",description:"Create one approved wallet-specific expense budget via Android budget sync. Dry-run by default; exact duplicate check and read-back required. All-wallet scope not yet verified.",
     inputSchema:{walletId:z.string().min(1),categoryId:z.string().min(1),amount:z.string(),startDate:z.string(),endDate:z.string(),repeat:z.boolean().default(false),execute:z.boolean().optional().default(false)},
