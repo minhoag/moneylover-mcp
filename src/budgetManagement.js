@@ -29,3 +29,26 @@ export function verifyBudgetCreate(budgets,expected){
  if(b.length!==1)return {verified:false,found:b.length};
  const x=view(b[0]);return {verified:x.walletId===expected.walletId&&x.categoryId===expected.categoryId&&String(x.amount)===String(expected.amount)&&x.startDate===expected.startDate&&x.endDate===expected.endDate&&x.repeat===expected.repeat,budget:x};
 }
+
+// Update is full replacement of the selected budget only. Require explicit
+// last-read revision and amount; preserve wallet/category, dates and repeat.
+const budgetFields=new Set(['_id','id','gid','account','wallet','accountId','walletId','ac','category','categoryId','c','amount','a','startDate','start_date','sd','endDate','end_date','ed','repeat','isRepeat','is_repeat','rp','version','f','isDelete','owner','lastEditBy','createdAt','updatedAt','lastUpdate','createdDate','modifiedDate']);
+const hasValue=x=>x!==null&&x!==undefined&&x!==''&&x!==false&&x!==0&&(!(Array.isArray(x))||x.length>0);
+export function planBudgetUpdate(budgets,wallets,categories,input){
+ const matches=budgets.filter(b=>!b.isDelete&&id(b)===input.budgetId);
+ if(matches.length!==1)throw Error('Expected one active budget ID');
+ const row=matches[0],before=view(row);
+ if(Object.keys(row).some(k=>!budgetFields.has(k)&&hasValue(row[k])))throw Error('Unknown nonempty budget fields; refuse lossy update');
+ if(!before.id||!before.walletId||!before.categoryId||!validDay(before.startDate)||!validDay(before.endDate)||typeof before.repeat!=='boolean'||!Number.isInteger(before.version)||before.version<0)throw Error('Existing budget fields or revision not verified');
+ if(before.version!==input.expectedVersion||String(before.amount)!==String(input.expectedAmount))throw Error('Budget changed since selection');
+ if(!wallets.some(w=>id(w)===before.walletId&&!w.isDelete&&!w.archived))throw Error('Current wallet is not an active wallet');
+ if(!categories.some(c=>id(c)===before.categoryId&&id(c.account)===before.walletId&&!c.isDelete&&Number(c.type)===2))throw Error('Current category not verified in budget wallet');
+ if(input.amount===undefined&&input.startDate===undefined&&input.endDate===undefined&&input.repeat===undefined)throw Error('Provide one changed field');
+ const after={...before,amount:exactAmount(input.amount??before.amount),startDate:input.startDate??before.startDate,endDate:input.endDate??before.endDate,repeat:input.repeat??before.repeat};
+ if(!validDay(after.startDate)||!validDay(after.endDate)||after.startDate>after.endDate||typeof after.repeat!=='boolean')throw Error('Invalid dates or repeat');
+ for(const b of budgets.filter(b=>!b.isDelete&&id(b)!==before.id)){const x=view(b);if(!x.walletId||!x.startDate||!x.endDate)throw Error('Unrecognized other budget; refuse duplicate risk');if(x.walletId===after.walletId&&x.categoryId===after.categoryId&&x.startDate<=after.endDate&&x.endDate>=after.startDate)throw Error('Update overlaps another budget');}
+ if(String(after.amount)===String(before.amount)&&after.startDate===before.startDate&&after.endDate===before.endDate&&after.repeat===before.repeat)return {before,after,unchanged:true};
+ after.version=before.version+1;
+ return {before,after,item:{a:after.amount,ac:after.walletId,c:after.categoryId,sd:after.startDate,ed:after.endDate,f:2,gid:after.id,rp:after.repeat,version:after.version}};
+}
+export function verifyBudgetUpdate(budgets,expected){const v=verifyBudgetCreate(budgets,expected);return {...v,verified:v.verified&&v.budget?.version===expected.version};}

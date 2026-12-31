@@ -22,7 +22,7 @@ import { planSnapshot, verifySnapshot, planTransferSnapshot, verifyTransferSnaps
 import { planWalletExclusion, verifyWalletExclusion, walletPublic, includedTotals } from "./walletSettings.js";
 import { categoryCatalog, planCreate, planEdit, verifyCategoryRows, verifyCategoryLabel, categoryPlanSummary, planDuplicateLabelRemoval, verifyDuplicateLabelRemoval, findAutoLabel, adoptAutoLabel } from "./categoryManagement.js";
 import {planBatchRetag,verifyBatchRetag} from "./batchRetag.js";
-import {planBudgetCreate,verifyBudgetCreate} from "./budgetManagement.js";
+import {planBudgetCreate,verifyBudgetCreate,planBudgetUpdate,verifyBudgetUpdate} from "./budgetManagement.js";
 
 const OAUTH_URL = "https://oauth.moneylover.me";
 const REVO_BASE_URL = "https://revoapi.moneylover.me/api";
@@ -295,6 +295,27 @@ export class MobileMoneyloverClient {
       const balancesUnchanged=JSON.stringify(balances(before))===JSON.stringify(balances(await this.getWallets()));
       return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",expected:plan.expected,verification,balancesUnchanged};
     }catch{return {status:"uncertain_not_retried",expected:plan.expected,message:"Fresh verification failed; inspect budget IDs before retry."};}
+  }
+
+  async updateBudget(input) {
+    this._accounts=null;this._categories=null;this._transactions=null;
+    const before=await this.getWallets(),budgets=await this.getBudgets();
+    const selected=budgets.find(b=>(b._id??b.id??b.gid)===input.budgetId&&!b.isDelete);
+    if(!selected)throw Error("Budget not found");
+    const wallet=selected.account??selected.wallet??selected.accountId??selected.walletId??selected.ac;
+    const walletId=typeof wallet==="string"?wallet:wallet?._id??wallet?.id??wallet?.gid;
+    if(!walletId)throw Error("Unknown budget wallet");
+    const plan=planBudgetUpdate(budgets,before,await this.getCategories(walletId),input);
+    if(plan.unchanged)return {status:"already_current",before:plan.before,after:plan.after};
+    if(input.execute!==true)return {status:"dry_run",before:plan.before,after:plan.after,item:plan.item};
+    let pushFailed=false;try{await this.#pushTransactions([plan.item],"budget");}catch{pushFailed=true;}
+    try{
+      const verification=verifyBudgetUpdate(await this.getBudgets(),plan.after);
+      this._accounts=null;this._transactions=null;
+      const balances=x=>x.map(w=>[w._id,String(w.balance)]).sort();
+      const balancesUnchanged=JSON.stringify(balances(before))===JSON.stringify(balances(await this.getWallets()));
+      return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",before:plan.before,after:plan.after,verification,balancesUnchanged};
+    }catch{return {status:"uncertain_not_retried",after:plan.after,message:"Fresh verification failed; no retry."};}
   }
 
   async getCategories(walletId) {

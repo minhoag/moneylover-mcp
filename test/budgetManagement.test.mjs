@@ -35,3 +35,28 @@ test('mobile calls confirmed budget endpoint with string envelope and verifies n
  };
  try{const c=new MobileMoneyloverClient('mock',{client:'mock'});assert.equal((await c.createBudget(input)).status,'dry_run');assert.equal(pushed,0);const result=await c.createBudget({...input,execute:true});assert.equal(result.status,'verified');assert.equal(pushed,1);assert.equal((await c.createBudget({...input,execute:true})).status,'already_exists');assert.equal(pushed,1);}finally{globalThis.fetch=old;}
 });
+
+import {planBudgetUpdate,verifyBudgetUpdate} from '../src/budgetManagement.js';
+test('single existing budget update keeps gid and all fields and increments revision',()=>{
+const row={_id:'b1',account:{_id:'w'},category:{_id:'c'},amount:2800000,startDate:'2027-01-01',endDate:'2027-01-31',repeat:false,version:4};
+const p=planBudgetUpdate([row],ws,cs,{budgetId:'b1',expectedAmount:'2800000',expectedVersion:4,amount:'3000000'});
+assert.deepEqual(p.item,{a:3000000,ac:'w',c:'c',sd:'2027-01-01',ed:'2027-01-31',f:2,gid:'b1',rp:false,version:5});
+assert.equal(verifyBudgetUpdate([{...row,amount:3000000,version:5}],p.after).verified,true);
+assert.equal(verifyBudgetUpdate([{...row,amount:3000000,version:4}],p.after).verified,false);
+assert.throws(()=>planBudgetUpdate([row],ws,cs,{budgetId:'b1',expectedAmount:'2800000',expectedVersion:3,amount:'3000000'}),/changed/);
+assert.throws(()=>planBudgetUpdate([{...row,unexpectedField:'keep'}],ws,cs,{budgetId:'b1',expectedAmount:'2800000',expectedVersion:4,amount:'3000000'}),/Unknown/);
+});
+test('mobile update budget submits exactly one item and verifies revision',async()=>{
+ const old=globalThis.fetch;
+ let rows=[{gid:'budget-1',a:2800000,ac:'w',c:'c',sd:'2027-01-01',ed:'2027-01-31',rp:false,version:0},{gid:'budget-2',a:1000000,ac:'w',c:'other',sd:'2027-01-01',ed:'2027-01-31',rp:false,version:1}],pushed=0;
+ globalThis.fetch=async(url,opts)=>{
+ const json=JSON.parse(opts.body);const reply=data=>({ok:true,status:200,text:async()=>JSON.stringify({status:true,data})});
+ if(url.endsWith('/sync/pull/account'))return reply(ws);
+ if(url.endsWith('/sync/pull/category/v2'))return reply(cs);
+ if(url.endsWith('/sync/pull/transaction/v2'))return reply([]);
+ if(url.endsWith('/sync/pull/budget/v2'))return reply(rows);
+ if(url.endsWith('/sync/push/budget')){const d=JSON.parse(json.data).d;assert.equal(d.length,1);assert.equal(d[0].f,2);assert.equal(d[0].version,1);assert.equal(d[0].gid,'budget-1');pushed++;rows=rows.map(b=>b.gid===d[0].gid?d[0]:b);return reply([{gid:d[0].gid,syncFlag:2}]);}
+ throw Error('Unexpected route');
+ };
+ try{const c=new MobileMoneyloverClient('mock',{client:'mock'});const input={budgetId:'budget-1',expectedAmount:'2800000',expectedVersion:0,amount:'3000000'};assert.equal((await c.updateBudget(input)).status,'dry_run');assert.equal(pushed,0);assert.equal((await c.updateBudget({...input,execute:true})).status,'verified');assert.equal(pushed,1);assert.equal(rows[1].a,1000000);}finally{globalThis.fetch=old;}
+});

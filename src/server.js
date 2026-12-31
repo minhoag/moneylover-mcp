@@ -215,6 +215,11 @@ export function createMoneyloverServer() {
     inputSchema:{walletId:z.string().min(1),categoryId:z.string().min(1),amount:z.string(),startDate:z.string(),endDate:z.string(),repeat:z.boolean().default(false),execute:z.boolean().optional().default(false)},
   },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.createBudget(payload)));}catch(error){return formatError(error);}});
 
+  server.registerTool("update_budget",{
+    title:"Update Budget",description:"Update one existing wallet-specific budget, retaining the existing gid, wallet/category, other fields, and using version+1. Requires last-read amount and version. Dry-run by default; verify exact result.",
+    inputSchema:{budgetId:z.string().min(1),expectedVersion:z.number().int().nonnegative(),expectedAmount:z.string(),amount:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional(),repeat:z.boolean().optional(),execute:z.boolean().optional().default(false)},
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.updateBudget(payload)));}catch(error){return formatError(error);}});
+
   server.registerTool("get_categories", {
     title: "Get Categories",
     description: "List categories for a wallet. Note: the ids returned here are wallet-specific; add_transaction translates them to global ids automatically.",
