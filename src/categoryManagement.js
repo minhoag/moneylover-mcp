@@ -120,3 +120,26 @@ export function adoptAutoLabel(plan,l){
  const label={...plan.label,id:id(l)};
  return {...plan,label,labelItem:makeLabel(label,2)};
 }
+
+// Delete a real, explicitly approved empty custom group. This is different
+// from duplicate-label repair: remove its own per-wallet rows AND label.
+export function planEmptyCategoryRemoval(inv,transactions,labelBudgets,walletBudgets,input){
+ const l=inv.labels.find(x=>id(x)===input.labelId);
+ if(!l||l.metadata||l.name!==input.expectedName)throw Error('Expected exact custom label/name');
+ const old=labelView(l),ids=sorted(input.expectedCategoryIds??[]);
+ if(!ids.length||!eq(ids,old.categoryIds)||unique(ids).length!==ids.length)throw Error('Label membership changed');
+ if(Object.keys(l).some(k=>!safeLabelKeys.has(k)))throw Error('Unknown label fields; no deletion');
+ const rows=inv.categories.filter(c=>ids.includes(id(c)));
+ if(rows.length!==ids.length||rows.some(c=>c.metadata||c.name!==old.name||Number(c.type)!==old.type||Object.keys(c).some(k=>!safeCatKeys.has(k))))throw Error('Category rows changed or unsupported');
+ if(inv.labels.some(t=>id(t)!==old.id&&(parent(t)===old.id||(t.categories??[]).some(k=>ids.includes(k))))||inv.categories.some(c=>ids.includes(parent(c))))throw Error('Category has children or references');
+ if(transactions.some(t=>!t.isDelete&&ids.includes(typeof t.category==='string'?t.category:id(t.category))))throw Error('Category has active transactions; refusing deletion');
+ if(labelBudgets.some(b=>!b.isDelete&&(b.labels??[]).some(k=>id(k)===old.id))||walletBudgets.some(b=>!b.isDelete&&ids.includes(typeof b.category==='string'?b.category:id(b.category))))throw Error('Category is still used by a budget');
+ return {label:old,rows:rows.map(catView),before:inv,categoryItems:rows.map((r,i)=>({...makeCategory(catView(r),3,90001+i),version:1,isDelete:true})),labelItem:{...makeLabel(old,3),v:1,isDelete:true}};
+}
+export function verifyEmptyCategoryRowsRemoved(inv,p){
+ const gone=new Set(p.rows.map(r=>r.id));
+ return !inv.categories.some(r=>gone.has(id(r)))&&eq(byId(inv.categories,catView),byId(p.before.categories.filter(r=>!gone.has(id(r))),catView));
+}
+export function verifyEmptyCategoryRemoval(inv,p){
+ return verifyEmptyCategoryRowsRemoved(inv,p)&&!inv.labels.some(l=>id(l)===p.label.id)&&eq(byId(inv.labels,labelView),byId(p.before.labels.filter(l=>id(l)!==p.label.id),labelView));
+}

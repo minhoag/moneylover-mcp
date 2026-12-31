@@ -128,3 +128,17 @@ test('global deletion uses exact snapshot, preserves all other budget fields',()
  assert.equal(verifyGlobalDelete([{...other,amount:5}],p).verified,false);
  assert.throws(()=>planGlobalDelete([row,other],gw,gc,{budgetId:'gb1',expected:{...gi,amount:'1'}}),/changed/);
 });
+test('Total uses empty wallet_id, custom period type 4, and matches empty accounts readback',()=>{
+ const total={...gi,walletIds:[],budgetType:4};
+ const p=planGlobalCreate([],gw,gc,total);
+ assert.deepEqual(p.body.wallet_id,[]);assert.equal(p.body.budget_type,4);
+ const row={_id:'gb-total',name:'Ăn uống',accounts:[],labels:[{_id:'l1'}],amount:2800000,start_date:'2026-12-28',end_date:'2027-01-27',isRepeat:false,budgetType:4,currencyId:4,isDelete:false};
+ assert.equal(verifyGlobalBudget([row],p.expected,'gb-total').verified,true);
+ assert.ok(planGlobalCreate([row],gw,gc,total).already);
+ assert.throws(()=>planGlobalCreate([row],gw,gc,gi),/Overlapping/);
+ assert.throws(()=>planGlobalCreate([],gw,gc,{...total,repeat:true}),/cannot repeat/);
+ const explicit={...row,accounts:[{_id:'w1'},{_id:'w2'}],budgetType:1};
+ const changed=planGlobalUpdate([explicit],gw,gc,{budgetId:'gb-total',expected:gi,patch:{walletIds:[],budgetType:4}});
+ assert.deepEqual(changed.body.wallet_id,[]);assert.equal(changed.body.budget_type,4);
+});
+test('single-label budget may have empty name for automatic category display',()=>{const p=planGlobalCreate([],gw,gc,{...gi,name:'',walletIds:[],budgetType:4});assert.equal(p.body.name,'');});

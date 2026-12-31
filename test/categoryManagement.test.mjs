@@ -18,3 +18,14 @@ test('mock MCP category mutation verifies rows before pushing label',async()=>{c
 import {planDuplicateLabelRemoval,verifyDuplicateLabelRemoval,findAutoLabel,adoptAutoLabel} from '../src/categoryManagement.js';
 test('exact duplicate unused label only removal retains intended category rows',()=>{const duplicate={...labels[1],_id:'duplicate'};delete duplicate.parent;const data={...inv,labels:[...labels,duplicate]};const p=planDuplicateLabelRemoval(data,'child','duplicate',[]);assert.equal(p.item.gid,'duplicate');assert.equal(p.item.f,3);assert.equal(verifyDuplicateLabelRemoval(inv,p),true);assert.throws(()=>planDuplicateLabelRemoval(data,'child','duplicate',[{category:{_id:'c1'}}]),/transactions/);assert.throws(()=>planDuplicateLabelRemoval({...data,labels:[...data.labels,{_id:'other',parent:{_id:'duplicate'}}]},'child','duplicate',[]),/parent/);});
 test('adopt server-generated matching root label instead of creating a second',()=>{const p=planCreate(inv,create);const l={...labelFrom(p.labelItem),_id:'auto'};delete l.parent;const found=findAutoLabel({...inv,labels:[...labels,l]},p);assert.equal(found._id,'auto');const a=adoptAutoLabel(p,found);assert.equal(a.labelItem.f,2);assert.equal(a.label.id,'auto');assert.equal(a.labelItem.pi,'parent');});
+import {planEmptyCategoryRemoval,verifyEmptyCategoryRemoval} from '../src/categoryManagement.js';
+test('empty category deletion requires no transactions, children or budget references',()=>{
+ const input={labelId:'child',expectedName:'Beverages',expectedCategoryIds:['c1','c2']};
+ const p=planEmptyCategoryRemoval(inv,[],[],[],input);assert.deepEqual(p.categoryItems.map(x=>[x.gid,x.f,x.version,x.isDelete]),[['c1',3,1,true],['c2',3,1,true]]);assert.equal(p.labelItem.f,3);
+ const after={...inv,categories:categories.slice(0,2),labels:[labels[0]]};
+ assert.equal(verifyEmptyCategoryRemoval(after,p),true);
+ assert.throws(()=>planEmptyCategoryRemoval(inv,[{category:{_id:'c1'}}],[],[],input),/active transactions/);
+ assert.throws(()=>planEmptyCategoryRemoval(inv,[],[{labels:[{_id:'child'}]}],[],input),/budget/);
+ assert.throws(()=>planEmptyCategoryRemoval(inv,[],[],[{category:'c1'}],input),/budget/);
+ assert.throws(()=>planEmptyCategoryRemoval(inv,[],[],[],{labelId:'parent',expectedName:'Household',expectedCategoryIds:['p1','p2']}),/children/);
+});

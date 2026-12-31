@@ -214,7 +214,7 @@ export function createMoneyloverServer() {
     title:"Get Global Budgets",description:"List budgets scoped to labels / total wallets via authorized Android read endpoint.",inputSchema:{},
   },async()=>{try{return formatSuccess(await runWithClient(undefined,c=>c.getLabelBudgets()));}catch(error){return formatError(error);}});
 
-  const globalBudgetFields={name:z.string().min(1),labelIds:z.array(z.string()).min(1),walletIds:z.array(z.string()).min(1),startDate:z.string(),endDate:z.string(),currencyId:z.number().int(),amount:z.string(),repeat:z.boolean(),budgetType:z.literal(1)};
+  const globalBudgetFields={name:z.string(),labelIds:z.array(z.string()).min(1),walletIds:z.array(z.string()),startDate:z.string(),endDate:z.string(),currencyId:z.number().int(),amount:z.string(),repeat:z.boolean(),budgetType:z.number().int().min(1).max(5)};
   server.registerTool("create_label_budget",{
     title:"Create Global Label Budget",description:"Create a real global budget for selected active wallets and global expense labels. Uses the verified next-api budget endpoint, duplicate/overlap check, dry-run by default, and live readback.",
     inputSchema:{...globalBudgetFields,execute:z.boolean().optional().default(false)}
@@ -223,6 +223,10 @@ export function createMoneyloverServer() {
     title:"Update Global Label Budget",description:"Update one existing global budget; requires exact current snapshot and keeps unchanged fields. Dry-run by default.",
     inputSchema:{budgetId:z.string().min(1),expected:z.object(globalBudgetFields),patch:z.object(globalBudgetFields).partial(),execute:z.boolean().optional().default(false)}
   },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.manageLabelBudget(payload,"update")));}catch(error){return formatError(error);}});
+  server.registerTool("batch_update_label_budgets",{
+    title:"Batch Update Global Budgets",description:"Update 1–20 explicitly approved budgets with exact prior snapshots, one preflight, sequential writes, overlap protection, and all-wallet balance and budget readback verification. Dry-run by default.",
+    inputSchema:{updates:z.array(z.object({budgetId:z.string().min(1),expected:z.object(globalBudgetFields),patch:z.object(globalBudgetFields).partial()})).min(1).max(20),execute:z.boolean().optional().default(false)}
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.batchUpdateLabelBudgets(payload)));}catch(error){return formatError(error);}});
   server.registerTool("delete_label_budget",{
     title:"Delete Global Label Budget",description:"Delete only one explicitly authorized budget, requiring exact current snapshot. Dry-run by default; verifies all other budgets and wallet balances unchanged. Never deletes transactions or categories.",
     inputSchema:{budgetId:z.string().min(1),expected:z.object(globalBudgetFields),execute:z.boolean().optional().default(false)}
@@ -367,6 +371,11 @@ export function createMoneyloverServer() {
     description:"Change category and optionally note for user-authorized ordinary transactions, preserving amount, date, ID, other fields and all wallet balances. Requires exact current snapshots and wallet-specific target category IDs. Dry-run by default. Excluded transactions require separate reconciliation. Verify all rows and never retry uncertain writes.",
     inputSchema:{updates:z.array(z.object({walletId:z.string(),transactionId:z.string(),expectedAmount:z.string(),expectedDate:z.string(),expectedNote:z.string(),expectedCategoryId:z.string(),categoryId:z.string(),note:z.string().min(1).optional()})).min(1).max(60),execute:z.boolean().optional().default(false)},
   },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.batchRetag(payload)));}catch(error){return formatError(error);}});
+
+  server.registerTool("delete_empty_category",{
+    title:"Delete Empty Custom Category",description:"Remove an explicitly authorized exact custom label and its wallet category rows ONLY if no transactions, child categories or budget references remain. Dry-run default; verify all other categories, transactions and balances unchanged.",
+    inputSchema:{labelId:z.string().min(1),expectedName:z.string().min(1),expectedCategoryIds:z.array(z.string()).min(1),execute:z.boolean().optional().default(false)}
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.deleteEmptyCategory(payload)));}catch(error){return formatError(error);}});
 
   server.registerTool("remove_duplicate_category_label",{
     title:"Remove a redundant category label only",

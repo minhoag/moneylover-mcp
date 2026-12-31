@@ -20,7 +20,7 @@ import { MoneyloverApiError } from "./moneyloverClient.js";
 import { planUpdate, verifyUpdate } from "./updateTransaction.js";
 import { planSnapshot, verifySnapshot, planTransferSnapshot, verifyTransferSnapshot } from "./reconcileSnapshot.js";
 import { planWalletExclusion, verifyWalletExclusion, walletPublic, includedTotals } from "./walletSettings.js";
-import { categoryCatalog, planCreate, planEdit, verifyCategoryRows, verifyCategoryLabel, categoryPlanSummary, planDuplicateLabelRemoval, verifyDuplicateLabelRemoval, findAutoLabel, adoptAutoLabel } from "./categoryManagement.js";
+import { categoryCatalog, planCreate, planEdit, verifyCategoryRows, verifyCategoryLabel, categoryPlanSummary, planDuplicateLabelRemoval, verifyDuplicateLabelRemoval, findAutoLabel, adoptAutoLabel, planEmptyCategoryRemoval, verifyEmptyCategoryRowsRemoved, verifyEmptyCategoryRemoval } from "./categoryManagement.js";
 import {planBatchRetag,verifyBatchRetag} from "./batchRetag.js";
 import {planBudgetCreate,verifyBudgetCreate,planBudgetUpdate,verifyBudgetUpdate} from "./budgetManagement.js";
 import {planGlobalCreate,planGlobalUpdate,verifyGlobalBudget,planGlobalDelete,verifyGlobalDelete} from "./globalBudgetManagement.js";
@@ -307,6 +307,26 @@ export class MobileMoneyloverClient {
       return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",verification,balancesUnchanged};
     }catch{return {status:"uncertain_not_retried",message:"Fresh read-back failed; inspect before considering retry."};}
   }
+  async batchUpdateLabelBudgets(params){
+    if(!Array.isArray(params.updates)||!params.updates.length||params.updates.length>20||new Set(params.updates.map(u=>u.budgetId)).size!==params.updates.length)throw Error("Provide 1–20 distinct global budget updates");
+    this._accounts=null;this._categories=null;this._transactions=null;
+    const wallets=await this.getWallets(),catalog=await this.getCategoryCatalog(),rows=await this.getLabelBudgets();
+    const plans=params.updates.map(input=>planGlobalUpdate(rows,wallets,catalog,input));
+    const expected=plans.map(p=>p.expected??p.already);
+    // Compare final intended scopes, not only each initial snapshot.
+    for(let i=0;i<expected.length;i++)for(let j=i+1;j<expected.length;j++){
+      const a=expected[i],b=expected[j];if(a.startDate<=b.endDate&&a.endDate>=b.startDate&&a.labelIds.some(l=>b.labelIds.includes(l))&&(!a.walletIds.length||!b.walletIds.length||a.walletIds.some(w=>b.walletIds.includes(w))))throw Error("Batch would create overlapping global budgets");
+    }
+    if(params.execute!==true)return {status:"dry_run",plans};
+    let failed=false,attempted=0;
+    for(const p of plans){if(p.already)continue;attempted++;try{await this.#writeLabelBudget("PUT",p.body,p.before.id);}catch{failed=true;break;}}
+    try{
+      const fresh=await this.getLabelBudgets(),results=expected.map(e=>verifyGlobalBudget(fresh,e,e.id));
+      this._accounts=null;this._transactions=null;
+      const bs=x=>x.map(w=>[w._id,String(w.balance)]).sort(),balancesUnchanged=JSON.stringify(bs(wallets))===JSON.stringify(bs(await this.getWallets()));
+      return {status:results.every(r=>r.verified)&&balancesUnchanged?(failed?"verified_after_error":"verified"):"uncertain_not_retried",attempted,results,balancesUnchanged};
+    }catch{return {status:"uncertain_not_retried",attempted,message:"Fresh read-back failed; inspect existing budgets before any retry."};}
+  }
   async deleteLabelBudget(input){
     this._accounts=null;this._categories=null;this._transactions=null;
     const before=await this.getWallets();
@@ -430,6 +450,27 @@ export class MobileMoneyloverClient {
     if(params.execute!==true)return {status:"dry_run",keepLabelId:p.keepId,duplicateLabelId:p.duplicateId,categoryCount:p.beforeRows.length};
     let pushFailed=false;try{await this.#pushTransactions([p.item],"label")}catch{pushFailed=true;}
     try{this._categories=null;const ok=verifyDuplicateLabelRemoval(await this.getCategoryInventory(),p);return {status:ok?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",keepLabelId:p.keepId,duplicateLabelId:p.duplicateId,categoryCount:p.beforeRows.length};}catch{return {status:"uncertain_not_retried",keepLabelId:p.keepId,duplicateLabelId:p.duplicateId};}
+  }
+
+  async deleteEmptyCategory(input){
+    this._accounts=null;this._categories=null;this._transactions=null;
+    const beforeWallets=await this.getWallets(),beforeTx=await this.#pullTransactions();
+    const p=planEmptyCategoryRemoval(await this.getCategoryInventory(),beforeTx,await this.getLabelBudgets(),await this.getBudgets(),input);
+    const summary={label:p.label.name,labelId:p.label.id,categoryCount:p.rows.length};
+    if(input.execute!==true)return {status:"dry_run",...summary};
+    let failed=false;
+    try{await this.#pushTransactions(p.categoryItems,"category/v2");}catch{failed=true;}
+    try{
+      this._categories=null;const inv=await this.getCategoryInventory();
+      if(!verifyEmptyCategoryRowsRemoved(inv,p))return {status:"uncertain_not_retried",stage:"categories",...summary};
+      if(inv.labels.some(l=>l._id===p.label.id)){try{await this.#pushTransactions([p.labelItem],"label");}catch{failed=true;}}
+      this._accounts=null;this._categories=null;this._transactions=null;
+      const after=await this.getCategoryInventory(),afterTx=await this.#pullTransactions(),afterWallets=await this.getWallets();
+      const txView=x=>x.filter(t=>!t.isDelete).map(t=>[t._id,t.account?._id,t.category?._id,String(t.amount),t.displayDate,t.note,!!t.exclude_report]).sort((a,b)=>a[0].localeCompare(b[0]));
+      const ws=x=>x.map(w=>[w._id,String(w.balance)]).sort();
+      const transactionsUnchanged=JSON.stringify(txView(beforeTx))===JSON.stringify(txView(afterTx)),balancesUnchanged=JSON.stringify(ws(beforeWallets))===JSON.stringify(ws(afterWallets));
+      return {status:verifyEmptyCategoryRemoval(after,p)&&transactionsUnchanged&&balancesUnchanged?(failed?"verified_after_error":"verified"):"uncertain_not_retried",...summary,transactionsUnchanged,balancesUnchanged};
+    }catch{return {status:"uncertain_not_retried",...summary,message:"Fresh verification failed; inspect before retry."};}
   }
 
   async getTransactions(walletId, startDate, endDate) {
