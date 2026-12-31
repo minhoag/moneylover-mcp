@@ -25,6 +25,7 @@ globalThis.fetch = async (url, opts = {}) => {
   });
   if (url.endsWith("/sync/pull/account")) return reply(accounts);
   if (url.endsWith("/sync/pull/category/v2")) return reply(categories);
+  if (url.endsWith("/sync/pull/label")) return reply(categories.map(r=>({_id:"label-"+r._id,name:r.name,type:r.type,categories:[r._id],exclude_accounts:[]})));
   if (url.endsWith("/sync/pull/transaction/v2")) return reply(transactions);
   if (url.endsWith("/sync/push/transaction/v2")) {
     const body = JSON.parse(opts.body);

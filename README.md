@@ -19,7 +19,8 @@ MoneyLover provides no official public API. This server uses the unofficial mobi
 | `get_wallets` | List wallets. |
 | `get_categories` | List categories for a wallet. |
 | `get_transactions` | List transactions for a wallet over a date range. |
-| `add_transaction` | Create a transaction in a wallet. |
+| `ensure_transaction_category` | Resolve an active wallet category and matching global label; optionally create and verify a missing group. |
+| `add_transaction` | Create a transaction only after verifying the wallet category and global label. |
 | `delete_transaction` | Delete a transaction by id (mobile backend). |
 
 ## Usage
@@ -99,3 +100,8 @@ npm test
 ## License
 
 MIT. This project is not affiliated with, endorsed by, or connected to MoneyLover.
+
+
+### Verified categories before transaction writes
+
+Use `get_categories` / `get_category_catalog` to select existing groups, or call `ensure_transaction_category` with `walletId`, `categoryName` and `type` (1 income; 2 expense). If the name is missing, specify `newCategory: {icon, walletIds, parentLabelId?}` using a verified icon and explicit wallet scope. The tool previews creation unless `execute: true`. It creates the wallet rows, reads them back, creates/adopts the global label, and verifies the result before returning the actual wallet-local ID. A stale, ambiguous, deleted or mismatched label blocks the operation. It never creates a duplicate group or uses a guessed or generic fallback ID. `add_transaction` accepts the same named-category and new-category fields and performs this sequence before pushing the actual transaction. Every transaction create/update sync push revalidates the actual ID, wallet and label, including batch reconciliation. No fake live transactions are needed for tests.

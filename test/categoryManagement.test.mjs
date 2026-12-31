@@ -29,3 +29,52 @@ test('empty category deletion requires no transactions, children or budget refer
  assert.throws(()=>planEmptyCategoryRemoval(inv,[],[],[{category:'c1'}],input),/budget/);
  assert.throws(()=>planEmptyCategoryRemoval(inv,[],[],[],{labelId:'parent',expectedName:'Household',expectedCategoryIds:['p1','p2']}),/children/);
 });
+
+import {resolveTransactionCategory} from '../src/categoryManagement.js';
+test('transaction guard requires wallet-local active row and matching label; never accepts stale or duplicate labels',()=>{
+ assert.equal(resolveTransactionCategory(inv,'w1',{categoryId:'c1'})._id,'c1');
+ assert.equal(resolveTransactionCategory(inv,'w2',{categoryName:'Beverages',type:2})._id,'c2');
+ assert.equal(resolveTransactionCategory(inv,'w2',{categoryId:'c1'}),null);
+ assert.equal(resolveTransactionCategory(inv,'w1',{categoryId:'invented'}),null);
+ assert.throws(()=>resolveTransactionCategory({...inv,labels:labels.slice(0,1)},'w1',{categoryId:'c1'}),/inconsistent/);
+ assert.throws(()=>resolveTransactionCategory({...inv,labels:[labels[0],{...labels[1],name:'Wrong'}]},'w1',{categoryId:'c1'}),/inconsistent/);
+ assert.throws(()=>resolveTransactionCategory({...inv,labels:[...labels,{...labels[1],_id:'dup'}]},'w1',{categoryId:'c1'}),/inconsistent/);
+});
+test('stale renamed orphan rows may be removed only with exact alternative healthy category and no references',()=>{
+ const ghosts=[cat('g1','w1','Beverages','icon_1'),cat('g2','w2','Beverages','icon_1')];
+ const gl={_id:'ghost',name:'Game',icon:'icon_1',type:2,metadata:'',categories:['g1','g2'],exclude_accounts:['w3']};
+ const data={...inv,labels:[...labels,gl],categories:[...categories,...ghosts]};
+ const request={labelId:'ghost',expectedName:'Game',expectedCategoryIds:['g1','g2'],expectedRowName:'Beverages'};
+ const plan=planEmptyCategoryRemoval(data,[],[],[],request);
+ assert.deepEqual(plan.rows.map(r=>r.id),['g1','g2']);
+ assert.ok(verifyEmptyCategoryRemoval(inv,plan));
+ assert.throws(()=>planEmptyCategoryRemoval(data,[{category:{_id:'g1'}}],[],[],request),/active transactions/);
+ assert.throws(()=>planEmptyCategoryRemoval({...data,labels:[labels[0],gl]},[],[],[],request),/healthy replacement/);
+ assert.throws(()=>planEmptyCategoryRemoval(data,[],[{labels:[{_id:'ghost'}]}],[],request),/budget/);
+});
+test('a missing named group is created and read back before transaction push; no dry-run writes',async()=>{
+ const original=globalThis.fetch;let cs=structuredClone(categories),ls=structuredClone(labels),ts=[],pushes=[];
+ const reply=data=>new Response(JSON.stringify({status:true,data}),{status:200});
+ globalThis.fetch=async(url,opts)=>{
+  if(url.endsWith('/sync/pull/account'))return reply(accounts);
+  if(url.endsWith('/sync/pull/category/v2'))return reply(cs);
+  if(url.endsWith('/sync/pull/label'))return reply(ls);
+  if(url.endsWith('/sync/pull/transaction/v2'))return reply(ts);
+  const items=JSON.parse(JSON.parse(opts.body).data).d;pushes.push(url);
+  if(url.endsWith('/sync/push/category/v2'))cs=cs.concat(items.map(catFrom));
+  else if(url.endsWith('/sync/push/label'))ls=ls.concat(items.map(labelFrom));
+  else if(url.endsWith('/sync/push/transaction/v2')){
+   for(const x of items){assert.ok(cs.some(r=>r._id===x.c));assert.ok(ls.some(l=>l.categories.includes(x.c)));ts.push({_id:x.gid,account:{_id:x.ac},category:{_id:x.c,type:2},amount:x.a,note:x.n,displayDate:x.dd});}
+  }else throw Error('Unexpected '+url);
+  return reply(items.map(x=>({gid:x.gid,syncFlag:x.f})));
+ };
+ try{
+  const c=new MobileMoneyloverClient('mock',{client:'mock'});
+  const args={walletId:'w1',categoryName:'Transit',type:2,newCategory:{walletIds:['w1','w2'],icon:'icon_2',parentLabelId:'parent'},amount:50,date:'2026-12-31',note:'Test fixture'};
+  assert.equal((await c.ensureTransactionCategory(args)).status,'category_creation_required');
+  assert.equal(pushes.length,0);
+  const saved=await c.addTransaction(args);assert.equal(saved.note,'Test fixture');assert.equal(pushes.length,3);
+  assert.ok(pushes[0].endsWith('/category/v2'));assert.ok(pushes[1].endsWith('/label'));assert.ok(pushes[2].endsWith('/transaction/v2'));
+  assert.equal((await c.ensureTransactionCategory(args)).status,'existing');assert.equal(pushes.length,3);
+ }finally{globalThis.fetch=original;}
+});

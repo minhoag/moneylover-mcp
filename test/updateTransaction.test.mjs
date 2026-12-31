@@ -11,7 +11,9 @@ function fixture({mode='success',existing=raw}={}){
   let row=structuredClone(existing),pushes=[],pulls=0;
   const reply=(data,extra={})=>new Response(JSON.stringify({status:true,data,...extra}),{status:200});
   globalThis.fetch=async(url,opts)=>{
+    if(url.endsWith('/sync/pull/account'))return reply([{_id:wallet,name:'Bank'}]);
     if(url.endsWith('/sync/pull/category/v2'))return reply([cat,other]);
+    if(url.endsWith('/sync/pull/label'))return reply([cat,other].map(r=>({_id:'label-'+r._id,name:r.name,type:r.type,categories:[r._id],exclude_accounts:[]})));
     if(url.endsWith('/sync/pull/transaction/v2')){pulls++;return reply([row]);}
     if(url.endsWith('/sync/push/transaction/v2')){
       const item=JSON.parse(JSON.parse(opts.body).data).d[0];pushes.push(item);

@@ -130,7 +130,17 @@ export function planEmptyCategoryRemoval(inv,transactions,labelBudgets,walletBud
  if(!ids.length||!eq(ids,old.categoryIds)||unique(ids).length!==ids.length)throw Error('Label membership changed');
  if(Object.keys(l).some(k=>!safeLabelKeys.has(k)))throw Error('Unknown label fields; no deletion');
  const rows=inv.categories.filter(c=>ids.includes(id(c)));
- if(rows.length!==ids.length||rows.some(c=>c.metadata||c.name!==old.name||Number(c.type)!==old.type||Object.keys(c).some(k=>!safeCatKeys.has(k))))throw Error('Category rows changed or unsupported');
+ // A stale label may retain unused rows renamed to an existing group. Permit
+ // removal only with exact expected row name and a separate healthy matching
+ // category in each wallet; never delete the actual surviving group.
+ const expectedRowName=input.expectedRowName??old.name;
+ if(rows.length!==ids.length||rows.some(c=>c.metadata||c.name!==expectedRowName||Number(c.type)!==old.type||Object.keys(c).some(k=>!safeCatKeys.has(k))))throw Error('Category rows changed or unsupported');
+ if(expectedRowName!==old.name){
+   for(const r of rows){
+     const alternatives=inv.categories.filter(c=>!ids.includes(id(c))&&wallet(c)===wallet(r)&&c.name===expectedRowName&&Number(c.type)===old.type&&inv.labels.some(k=>id(k)!==old.id&&k.name===expectedRowName&&Number(k.type)===old.type&&(k.categories??[]).includes(id(c))));
+     if(alternatives.length!==1)throw Error('No unique healthy replacement for stale category row');
+   }
+ }
  if(inv.labels.some(t=>id(t)!==old.id&&(parent(t)===old.id||(t.categories??[]).some(k=>ids.includes(k))))||inv.categories.some(c=>ids.includes(parent(c))))throw Error('Category has children or references');
  if(transactions.some(t=>!t.isDelete&&ids.includes(typeof t.category==='string'?t.category:id(t.category))))throw Error('Category has active transactions; refusing deletion');
  if(labelBudgets.some(b=>!b.isDelete&&(b.labels??[]).some(k=>id(k)===old.id))||walletBudgets.some(b=>!b.isDelete&&ids.includes(typeof b.category==='string'?b.category:id(b.category))))throw Error('Category is still used by a budget');
@@ -142,4 +152,28 @@ export function verifyEmptyCategoryRowsRemoved(inv,p){
 }
 export function verifyEmptyCategoryRemoval(inv,p){
  return verifyEmptyCategoryRowsRemoved(inv,p)&&!inv.labels.some(l=>id(l)===p.label.id)&&eq(byId(inv.labels,labelView),byId(p.before.labels.filter(l=>id(l)!==p.label.id),labelView));
+}
+
+// Transaction category lookup is against fresh wallet rows AND their global
+// label, not names or guessed IDs alone. A mismatched/stale label fails closed.
+export function resolveTransactionCategory(inv,walletId,selector){
+ if(!inv.accounts.some(w=>id(w)===walletId&&!w.isDelete&&!w.archived))throw Error("Transaction wallet is not active");
+ const candidates=inv.categories.filter(c=>!c.isDelete&&wallet(c)===walletId&&
+   (selector.categoryId!==undefined?(id(c)===selector.categoryId||Boolean(c.metadata)&&c.metadata===selector.categoryId):lower(c.name)===lower(selector.categoryName))&&
+   (selector.type===undefined||Number(c.type)===Number(selector.type)));
+ const valid=candidates.filter(c=>{
+   const memberships=inv.labels.filter(l=>!l.isDelete&&(l.categories??[]).includes(id(c)));
+   if(memberships.length!==1)return false;
+   const l=memberships[0];
+   if(lower(l.name)!==lower(c.name)||Number(l.type)!==Number(c.type)||(l.exclude_accounts??[]).includes(walletId))return false;
+   if(parent(c)){
+     const p=inv.categories.find(r=>id(r)===parent(c)&&wallet(r)===walletId&&!r.isDelete);
+     const pl=inv.labels.find(x=>id(x)===parent(l)&&!x.isDelete);
+     if(!p||!pl||!(pl.categories??[]).includes(id(p)))return false;
+   }
+   return !parent(l)||inv.labels.some(x=>id(x)===parent(l)&&!x.isDelete);
+ });
+ if(valid.length===1)return valid[0];
+ if(candidates.length)throw Error('Category label/link is inconsistent or ambiguous; repair existing group first');
+ return null;
 }

@@ -243,7 +243,7 @@ export function createMoneyloverServer() {
 
   server.registerTool("get_categories", {
     title: "Get Categories",
-    description: "List categories for a wallet. Note: the ids returned here are wallet-specific; add_transaction translates them to global ids automatically.",
+    description: "List wallet-specific category IDs. Use ensure_transaction_category to validate the active group and its label before a write.",
     inputSchema: { ...tokenArgument, walletId: z.string().min(1) },
   }, async ({ token, walletId }) => {
     try {
@@ -270,32 +270,26 @@ export function createMoneyloverServer() {
     }
   });
 
+  const newCategorySpec=z.object({icon:z.string().min(1),walletIds:z.array(z.string().min(1)).min(1),parentLabelId:z.string().optional()});
+  const transactionCategoryFields={walletId:z.string().min(1),categoryId:z.string().min(1).optional(),categoryName:z.string().min(1).optional(),type:z.union([z.literal(1),z.literal(2)]).optional(),newCategory:newCategorySpec.optional()};
+  server.registerTool("ensure_transaction_category",{
+    title:"Resolve or create a verified transaction category",
+    description:"Resolve the exact existing wallet category and its global label. If missing, supply categoryName, type and explicit newCategory scope/icon to plan creation; execute=true creates and reads back both layers. No invented IDs or silent fallback. Conflicting existing groups must be repaired instead of duplicated.",
+    inputSchema:{...transactionCategoryFields,execute:z.boolean().optional().default(false)}
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.ensureTransactionCategory(payload)));}catch(error){return formatError(error);}});
   server.registerTool("add_transaction", {
     title: "Add Transaction",
-    description: "Create a new transaction in a wallet. categoryId may be a wallet-specific id from get_categories or a global category id; it is translated to the global id the current API expects. If the category exists in the wallet but cannot be mapped to a global id (e.g. never used there), the wallet's generic category of the same type is used instead and the response reports it under categoryFallback. An unknown category id is rejected instead of being sent to the server.",
+    description: "Record a transaction only against a freshly verified wallet category and matching global label. Supply categoryId from get_categories, or categoryName and type. If the group does not exist, provide explicitly approved newCategory icon and wallet scope; both category and label must be created and verified before this transaction is pushed. Never guesses or falls back to a generic category.",
     inputSchema: {
-      ...tokenArgument,
-      walletId: z.string().min(1).describe("Wallet identifier"),
-      categoryId: z.string().min(1).describe("Category identifier (wallet-specific or global)"),
+      ...tokenArgument,...transactionCategoryFields,
       amount: z.union([z.string(), z.number()]).describe("Transaction amount"),
       note: z.string().optional().describe("Optional transaction note"),
       date: z.string().regex(/\d{4}-\d{2}-\d{2}/).describe("Display date in YYYY-MM-DD format"),
       with: z.array(z.string()).optional().describe("Optional array of related parties"),
     },
   }, async ({ token, ...payload }) => {
-    try {
-      const data = await runWithClient(token, (c) => c.addTransaction({
-        walletId: payload.walletId,
-        categoryId: payload.categoryId,
-        amount: payload.amount,
-        note: payload.note,
-        date: payload.date,
-        with: payload.with,
-      }));
-      return formatSuccess(data ?? {});
-    } catch (error) {
-      return formatError(error);
-    }
+    try {return formatSuccess(await runWithClient(token,c=>c.addTransaction(payload)));}
+    catch(error){return formatError(error);}
   });
 
   server.registerTool("update_transaction", {
@@ -374,7 +368,7 @@ export function createMoneyloverServer() {
 
   server.registerTool("delete_empty_category",{
     title:"Delete Empty Custom Category",description:"Remove an explicitly authorized exact custom label and its wallet category rows ONLY if no transactions, child categories or budget references remain. Dry-run default; verify all other categories, transactions and balances unchanged.",
-    inputSchema:{labelId:z.string().min(1),expectedName:z.string().min(1),expectedCategoryIds:z.array(z.string()).min(1),execute:z.boolean().optional().default(false)}
+    inputSchema:{labelId:z.string().min(1),expectedName:z.string().min(1),expectedCategoryIds:z.array(z.string()).min(1),expectedRowName:z.string().min(1).optional(),execute:z.boolean().optional().default(false)}
   },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.deleteEmptyCategory(payload)));}catch(error){return formatError(error);}});
 
   server.registerTool("remove_duplicate_category_label",{

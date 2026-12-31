@@ -17,10 +17,10 @@
 // it via MONEYLOVER_MOBILE_CLIENT / MONEYLOVER_MOBILE_SECRET.
 import { randomUUID } from "node:crypto";
 import { MoneyloverApiError } from "./moneyloverClient.js";
-import { planUpdate, verifyUpdate } from "./updateTransaction.js";
+import { planUpdate, verifyUpdate, exactAmount } from "./updateTransaction.js";
 import { planSnapshot, verifySnapshot, planTransferSnapshot, verifyTransferSnapshot } from "./reconcileSnapshot.js";
 import { planWalletExclusion, verifyWalletExclusion, walletPublic, includedTotals } from "./walletSettings.js";
-import { categoryCatalog, planCreate, planEdit, verifyCategoryRows, verifyCategoryLabel, categoryPlanSummary, planDuplicateLabelRemoval, verifyDuplicateLabelRemoval, findAutoLabel, adoptAutoLabel, planEmptyCategoryRemoval, verifyEmptyCategoryRowsRemoved, verifyEmptyCategoryRemoval } from "./categoryManagement.js";
+import { categoryCatalog, planCreate, planEdit, verifyCategoryRows, verifyCategoryLabel, categoryPlanSummary, planDuplicateLabelRemoval, verifyDuplicateLabelRemoval, findAutoLabel, adoptAutoLabel, planEmptyCategoryRemoval, verifyEmptyCategoryRowsRemoved, verifyEmptyCategoryRemoval, resolveTransactionCategory } from "./categoryManagement.js";
 import {planBatchRetag,verifyBatchRetag} from "./batchRetag.js";
 import {planBudgetCreate,verifyBudgetCreate,planBudgetUpdate,verifyBudgetUpdate} from "./budgetManagement.js";
 import {planGlobalCreate,planGlobalUpdate,verifyGlobalBudget,planGlobalDelete,verifyGlobalDelete} from "./globalBudgetManagement.js";
@@ -489,33 +489,42 @@ export class MobileMoneyloverClient {
   // themselves (the sync push takes them as-is), so resolution is a
   // lookup in the wallet's category list, by id or metadata. An
   // unknown id is rejected instead of being pushed blind.
+  async ensureTransactionCategory(params) {
+    const walletId=ensureString(params.walletId,"walletId");
+    if((params.categoryId===undefined)===(params.categoryName===undefined))throw Error("Specify exactly one categoryId or categoryName");
+    const selector=params.categoryId!==undefined?{categoryId:ensureString(params.categoryId,"categoryId"),type:params.type}:{categoryName:ensureString(params.categoryName,"categoryName"),type:params.type};
+    if(selector.categoryName!==undefined&&![1,2].includes(selector.type))throw Error("Category name requires income/expense type");
+    this._accounts=null;this._categories=null;
+    const inv=await this.getCategoryInventory();
+    const row=resolveTransactionCategory(inv,walletId,selector);
+    if(row)return {status:"existing",category:row};
+    if(!params.newCategory||selector.categoryId!==undefined)throw new MoneyloverApiError("Unknown category in specified wallet; create and verify the group before recording",{code:"UNKNOWN_CATEGORY"});
+    const spec={...params.newCategory,name:selector.categoryName,type:selector.type};
+    if(!spec.walletIds?.includes(walletId))throw Error("New group must include transaction wallet");
+    const plan=planCreate(inv,spec);
+    if(params.execute!==true)return {status:"category_creation_required",category:categoryPlanSummary(plan)};
+    const created=await this.manageCategory({...spec,execute:true},"create");
+    if(!["verified","verified_after_error"].includes(created.status))throw Error("Category creation not verified; no transaction recorded");
+    this._accounts=null;this._categories=null;
+    const fresh=resolveTransactionCategory(await this.getCategoryInventory(),walletId,selector);
+    if(!fresh||!created.rows.some(r=>r.walletId===walletId&&r.id===fresh._id))throw Error("Created category could not be resolved; no transaction recorded");
+    return {status:"created",category:fresh};
+  }
+
   async #resolveCategory(walletId, categoryId) {
-    const input = ensureString(categoryId, "categoryId");
-    const categories = await this.getCategories(walletId);
-    const match = categories.find(
-      (c) => c?._id === input || c?.id === input || c?.metadata === input,
-    );
-    if (!match) {
-      throw new MoneyloverApiError(
-        `Unknown category "${input}" in wallet ${walletId}: not in the wallet's category list — refusing to push it`,
-        { code: "UNKNOWN_CATEGORY" },
-      );
-    }
-    return match;
+    const result=await this.ensureTransactionCategory({walletId,categoryId});
+    return result.category;
   }
 
   async addTransaction(params) {
     if (!params || typeof params !== "object") throw new Error("params is required");
     const walletId = ensureString(params.walletId ?? params.WalletID, "walletId");
-    const category = await this.#resolveCategory(
-      walletId,
-      params.categoryId ?? params.CategoryID,
-    );
     const rawAmount = params.amount ?? params.Amount;
-    const amount = typeof rawAmount === "number" ? rawAmount : Number(rawAmount);
-    if (!Number.isFinite(amount)) throw new Error("amount must be a number");
+    const amount=exactAmount(rawAmount);
     const day = ensureDateString(params.date ?? params.Date);
+    if(Number.isNaN(Date.parse(day+"T00:00:00Z"))||new Date(day+"T00:00:00Z").toISOString().slice(0,10)!==day)throw Error("Invalid date");
     const note = typeof params.note === "string" ? params.note : (params.Note ?? "");
+    const {category}=await this.ensureTransactionCategory({walletId,categoryId:params.categoryId??params.CategoryID,categoryName:params.categoryName,type:params.type,newCategory:params.newCategory,execute:true});
     // Short-form sync object, as pushed by the Android app and by the
     // one-off scripts that recorded transactions on 2026-12-23.
     const item = {
@@ -539,7 +548,7 @@ export class MobileMoneyloverClient {
     // Verify by reading back: a push response alone does not prove the
     // transaction landed.
     const found = (await this.#pullTransactions()).find((t) => t?._id === item.gid);
-    if (!found) {
+    if (!found || found.isDelete || found.account?._id!==walletId || found.category?._id!==item.c || Number(found.category?.type)!==Number(category.type) || Boolean(found.exclude_report)!==Boolean(item.er) || Number(found.amount)!==amount || found.displayDate?.slice(0,10)!==day || (found.note??"")!==note) {
       throw new MoneyloverApiError(
         `Pushed transaction ${item.gid} was not found on read-back; verify before retrying to avoid a duplicate`,
         { code: "PUSH_NOT_VERIFIED" },
@@ -650,7 +659,8 @@ export class MobileMoneyloverClient {
     this._accounts=null;this._transactions=null;this._categories=null;
     const wallets=await this.getWallets();
     const rows=await this.#pullTransactions();
-    const categories=new Map();
+    const categories=new Map(),inventory=await this.getCategoryInventory();
+    for(const u of params.updates){if(!resolveTransactionCategory(inventory,u.walletId,{categoryId:u.categoryId}))throw Error("Target group not found in wallet");}
     for(const walletId of new Set(params.updates.map(x=>x.walletId)))categories.set(walletId,await this.getCategories(walletId));
     const plan=planBatchRetag(rows,categories,params.updates);
     const summary={updates:plan.plans.map(p=>({before:p.before,after:p.after})),count:plan.items.length};
@@ -710,6 +720,17 @@ export class MobileMoneyloverClient {
 
   async #pushTransactions(items, kind = "transaction/v2") {
     if (!["transaction/v2", "account", "category/v2", "label", "budget"].includes(kind)) throw new Error("Unsupported sync kind");
+    // Final guard at the transport boundary: every new/updated transaction,
+    // including batch and reconciliation paths, must reference an active wallet
+    // category and matching label read from the server, never an invented ID.
+    if(kind==="transaction/v2"&&items.some(x=>x.f===1||x.f===2)){
+      this._accounts=null;this._categories=null;
+      const inventory=await this.getCategoryInventory();
+      for(const x of items.filter(x=>x.f===1||x.f===2)){
+        const actual=resolveTransactionCategory(inventory,x.ac,{categoryId:x.c});
+        if(!actual||actual._id!==x.c)throw Error("Transaction category ID is not verified in its wallet; no push");
+      }
+    }
     const writeAppVersion=kind==="budget"?"7158":APP_VERSION;
     const response = await fetch(`${REVO_BASE_URL}/sync/push/${kind}`, {
       method: "POST",
