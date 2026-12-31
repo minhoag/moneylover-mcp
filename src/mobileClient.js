@@ -23,6 +23,7 @@ import { planWalletExclusion, verifyWalletExclusion, walletPublic, includedTotal
 import { categoryCatalog, planCreate, planEdit, verifyCategoryRows, verifyCategoryLabel, categoryPlanSummary, planDuplicateLabelRemoval, verifyDuplicateLabelRemoval, findAutoLabel, adoptAutoLabel } from "./categoryManagement.js";
 import {planBatchRetag,verifyBatchRetag} from "./batchRetag.js";
 import {planBudgetCreate,verifyBudgetCreate,planBudgetUpdate,verifyBudgetUpdate} from "./budgetManagement.js";
+import {planGlobalCreate,planGlobalUpdate,verifyGlobalBudget} from "./globalBudgetManagement.js";
 
 const OAUTH_URL = "https://oauth.moneylover.me";
 const REVO_BASE_URL = "https://revoapi.moneylover.me/api";
@@ -283,6 +284,29 @@ export class MobileMoneyloverClient {
   // Global/label budgets are a distinct resource from per-wallet budgets.
   async getLabelBudgets() { return (await this.#pullAll("/sync/pull/budget-label")).filter(b=>!b?.isDelete); }
 
+  async #writeLabelBudget(method,body,budgetId) {
+    const path="https://next-api.moneylover.com/api/v1/budget"+(budgetId?"/"+encodeURIComponent(budgetId):"");
+    const response=await fetch(path,{method,redirect:"error",headers:{...MobileMoneyloverClient.#appHeaders(this.client,this.token),appversion:"7158","Content-Type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(this.timeoutMs)});
+    const data=await response.json();
+    if(!response.ok||data?.status!==200||!data?.data?.id)throw new MoneyloverApiError("Global budget write not confirmed",{code:data?.error??response.status});
+    return data.data.id;
+  }
+  async manageLabelBudget(input,operation) {
+    this._accounts=null;this._categories=null;this._transactions=null;
+    const before=await this.getWallets(),catalog=await this.getCategoryCatalog(),rows=await this.getLabelBudgets();
+    const plan=operation==="create"?planGlobalCreate(rows,before,catalog,input):planGlobalUpdate(rows,before,catalog,input);
+    if(plan.already)return {status:operation==="create"?"already_exists":"already_current",budget:plan.already};
+    if(input.execute!==true)return {status:"dry_run",...plan};
+    let receiptId,pushFailed=false;
+    try{receiptId=await this.#writeLabelBudget(operation==="create"?"POST":"PUT",plan.body,operation==="update"?plan.before.id:undefined);}catch{pushFailed=true;}
+    try{
+      const verification=verifyGlobalBudget(await this.getLabelBudgets(),plan.expected,operation==="update"?plan.before.id:receiptId);
+      this._accounts=null;this._transactions=null;
+      const balance=x=>x.map(w=>[w._id,String(w.balance)]).sort();
+      const balancesUnchanged=JSON.stringify(balance(before))===JSON.stringify(balance(await this.getWallets()));
+      return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",verification,balancesUnchanged};
+    }catch{return {status:"uncertain_not_retried",message:"Fresh read-back failed; inspect before considering retry."};}
+  }
   async createBudget(input) {
     this._accounts=null;this._categories=null;this._transactions=null;
     const before=await this.getWallets();

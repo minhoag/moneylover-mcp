@@ -214,6 +214,15 @@ export function createMoneyloverServer() {
     title:"Get Global Budgets",description:"List budgets scoped to labels / total wallets via authorized Android read endpoint.",inputSchema:{},
   },async()=>{try{return formatSuccess(await runWithClient(undefined,c=>c.getLabelBudgets()));}catch(error){return formatError(error);}});
 
+  const globalBudgetFields={name:z.string().min(1),labelIds:z.array(z.string()).min(1),walletIds:z.array(z.string()).min(1),startDate:z.string(),endDate:z.string(),currencyId:z.number().int(),amount:z.string(),repeat:z.boolean(),budgetType:z.literal(1)};
+  server.registerTool("create_label_budget",{
+    title:"Create Global Label Budget",description:"Create a real global budget for selected active wallets and global expense labels. Uses the verified next-api budget endpoint, duplicate/overlap check, dry-run by default, and live readback.",
+    inputSchema:{...globalBudgetFields,execute:z.boolean().optional().default(false)}
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.manageLabelBudget(payload,"create")));}catch(error){return formatError(error);}});
+  server.registerTool("update_label_budget",{
+    title:"Update Global Label Budget",description:"Update one existing global budget; requires exact current snapshot and keeps unchanged fields. Dry-run by default.",
+    inputSchema:{budgetId:z.string().min(1),expected:z.object(globalBudgetFields),patch:z.object(globalBudgetFields).partial(),execute:z.boolean().optional().default(false)}
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.manageLabelBudget(payload,"update")));}catch(error){return formatError(error);}});
   server.registerTool("create_budget",{
     title:"Create Budget",description:"Create one approved wallet-specific expense budget via Android budget sync. Dry-run by default; exact duplicate check and read-back required. All-wallet scope not yet verified.",
     inputSchema:{walletId:z.string().min(1),categoryId:z.string().min(1),amount:z.string(),startDate:z.string(),endDate:z.string(),repeat:z.boolean().default(false),execute:z.boolean().optional().default(false)},

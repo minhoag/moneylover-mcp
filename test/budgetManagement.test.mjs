@@ -77,3 +77,40 @@ test('global budget get uses distinct label endpoint only',async()=>{
  globalThis.fetch=async(url,opts)=>{calls.push(url);assert.equal(opts.method,'POST');return {ok:true,status:200,text:async()=>JSON.stringify({status:true,data:[{_id:'label-budget'},{_id:'deleted',isDelete:true}]})}};
  try{const c=new MobileMoneyloverClient('mock',{client:'mock'});assert.deepEqual(await c.getLabelBudgets(),[{_id:'label-budget'}]);assert.equal(calls.length,1);assert.ok(calls[0].endsWith('/sync/pull/budget-label'));}finally{globalThis.fetch=old;}
 });
+import {planGlobalCreate,planGlobalUpdate,verifyGlobalBudget} from '../src/globalBudgetManagement.js';
+const gw=[{_id:'w1',name:'Bank',currency_id:4,account_type:0},{_id:'w2',name:'Credit',currency_id:4,account_type:4}];
+const gc={groups:[{id:'l1',name:'Food',type:2,wallets:['Bank','Credit']},{id:'l2',name:'Home',type:2,wallets:['Bank','Credit']}]};
+const gi={name:'Ăn uống',labelIds:['l1'],walletIds:['w2','w1'],startDate:'2026-12-28',endDate:'2027-01-27',currencyId:4,amount:'2800000',repeat:false,budgetType:1};
+test('global creation exact direct JSON, correct label and selected scope, overlap checks',()=>{
+ const p=planGlobalCreate([],gw,gc,gi);
+ assert.deepEqual(p.body,{label_id:['l1'],wallet_id:['w1','w2'],start_date:'2026-12-28',end_date:'2027-01-27',currency_id:4,amount:2800000,is_repeat:false,budget_type:1,name:'Ăn uống'});
+ const row={_id:'gb1',name:'Ăn uống',accounts:[{_id:'w2'},{_id:'w1'}],labels:[{_id:'l1'}],amount:2800000,start_date:'2026-12-28T00:00:00.000Z',end_date:'2027-01-27T00:00:00.000Z',isRepeat:false,budgetType:1,currencyId:4,isDelete:false};
+ assert.equal(verifyGlobalBudget([row],p.expected,'gb1').verified,true);
+ assert.equal(verifyGlobalBudget([{...row,amount:5}],p.expected,'gb1').verified,false);
+ assert.ok(planGlobalCreate([row],gw,gc,gi).already);
+ assert.throws(()=>planGlobalCreate([row],gw,gc,{...gi,amount:'1'}),/Overlapping/);
+ const upd=planGlobalUpdate([row],gw,gc,{budgetId:'gb1',expected:gi,patch:{amount:'2900000'}});
+ assert.equal(upd.body.id,'gb1');assert.equal(upd.body.amount,2900000);
+ assert.throws(()=>planGlobalUpdate([row],gw,gc,{budgetId:'gb1',expected:{...gi,amount:'5'},patch:{amount:'2900000'}}),/changed/);
+});
+test('global POST and PUT use next-api direct JSON with authenticated read-back',async()=>{
+ const old=globalThis.fetch;let rows=[],writes=[];
+ const accounts=gw.map(w=>({...w,isDelete:false,exclude_total:false}));
+ const categories=accounts.map((w,i)=>({_id:'c'+i,name:'Food',type:2,account:{_id:w._id},isDelete:false,metadata:'',icon:'icon_73'}));
+ const labels=[{_id:'l1',name:'Food',type:2,metadata:'',icon:'icon_73',categories:categories.map(c=>c._id),exclude_accounts:[],isDelete:false}];
+ globalThis.fetch=async(url,opts)=>{
+  const r=data=>({ok:true,status:200,text:async()=>JSON.stringify({status:true,data})});
+  if(url.endsWith('/sync/pull/account'))return r(accounts);
+  if(url.endsWith('/sync/pull/category/v2'))return r(categories);
+  if(url.endsWith('/sync/pull/label'))return r(labels);
+  if(url.endsWith('/sync/pull/transaction/v2'))return r([]);
+  if(url.endsWith('/sync/pull/budget-label'))return r(rows);
+  if(url.startsWith('https://next-api.moneylover.com/api/v1/budget')){
+   const b=JSON.parse(opts.body);assert.equal(b.data,undefined);assert.equal(b.av,undefined);assert.equal(opts.redirect,'error');writes.push({method:opts.method,url});
+   const gid=b.id??'global-fixture';rows=[{_id:gid,name:b.name,accounts:b.wallet_id.map(_id=>({_id,isDelete:false})),labels:b.label_id.map(_id=>({_id,isDelete:false})),amount:b.amount,start_date:b.start_date,end_date:b.end_date,isRepeat:b.is_repeat,budgetType:b.budget_type,currencyId:b.currency_id,isDelete:false}];
+   return {ok:true,status:200,json:async()=>({status:200,data:{id:gid}})};
+  }
+  throw Error('unexpected mock endpoint '+url);
+ };
+ try{const c=new MobileMoneyloverClient('mock',{client:'mock'});assert.equal((await c.manageLabelBudget(gi,'create')).status,'dry_run');assert.equal(writes.length,0);const created=await c.manageLabelBudget({...gi,execute:true},'create');assert.equal(created.status,'verified');assert.equal(writes[0].method,'POST');assert.equal((await c.manageLabelBudget({...gi,execute:true},'create')).status,'already_exists');assert.equal(writes.length,1);const upd=await c.manageLabelBudget({budgetId:'global-fixture',expected:gi,patch:{amount:'2900000'},execute:true},'update');assert.equal(upd.status,'verified');assert.equal(writes[1].method,'PUT');assert.ok(writes[1].url.endsWith('/global-fixture'));}finally{globalThis.fetch=old;}
+});
