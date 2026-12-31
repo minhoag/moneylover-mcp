@@ -223,6 +223,10 @@ export function createMoneyloverServer() {
     title:"Update Global Label Budget",description:"Update one existing global budget; requires exact current snapshot and keeps unchanged fields. Dry-run by default.",
     inputSchema:{budgetId:z.string().min(1),expected:z.object(globalBudgetFields),patch:z.object(globalBudgetFields).partial(),execute:z.boolean().optional().default(false)}
   },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.manageLabelBudget(payload,"update")));}catch(error){return formatError(error);}});
+  server.registerTool("delete_label_budget",{
+    title:"Delete Global Label Budget",description:"Delete only one explicitly authorized budget, requiring exact current snapshot. Dry-run by default; verifies all other budgets and wallet balances unchanged. Never deletes transactions or categories.",
+    inputSchema:{budgetId:z.string().min(1),expected:z.object(globalBudgetFields),execute:z.boolean().optional().default(false)}
+  },async(payload)=>{try{return formatSuccess(await runWithClient(undefined,c=>c.deleteLabelBudget(payload)));}catch(error){return formatError(error);}});
   server.registerTool("create_budget",{
     title:"Create Budget",description:"Create one approved wallet-specific expense budget via Android budget sync. Dry-run by default; exact duplicate check and read-back required. All-wallet scope not yet verified.",
     inputSchema:{walletId:z.string().min(1),categoryId:z.string().min(1),amount:z.string(),startDate:z.string(),endDate:z.string(),repeat:z.boolean().default(false),execute:z.boolean().optional().default(false)},

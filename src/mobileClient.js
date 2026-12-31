@@ -23,7 +23,7 @@ import { planWalletExclusion, verifyWalletExclusion, walletPublic, includedTotal
 import { categoryCatalog, planCreate, planEdit, verifyCategoryRows, verifyCategoryLabel, categoryPlanSummary, planDuplicateLabelRemoval, verifyDuplicateLabelRemoval, findAutoLabel, adoptAutoLabel } from "./categoryManagement.js";
 import {planBatchRetag,verifyBatchRetag} from "./batchRetag.js";
 import {planBudgetCreate,verifyBudgetCreate,planBudgetUpdate,verifyBudgetUpdate} from "./budgetManagement.js";
-import {planGlobalCreate,planGlobalUpdate,verifyGlobalBudget} from "./globalBudgetManagement.js";
+import {planGlobalCreate,planGlobalUpdate,verifyGlobalBudget,planGlobalDelete,verifyGlobalDelete} from "./globalBudgetManagement.js";
 
 const OAUTH_URL = "https://oauth.moneylover.me";
 const REVO_BASE_URL = "https://revoapi.moneylover.me/api";
@@ -306,6 +306,24 @@ export class MobileMoneyloverClient {
       const balancesUnchanged=JSON.stringify(balance(before))===JSON.stringify(balance(await this.getWallets()));
       return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",verification,balancesUnchanged};
     }catch{return {status:"uncertain_not_retried",message:"Fresh read-back failed; inspect before considering retry."};}
+  }
+  async deleteLabelBudget(input){
+    this._accounts=null;this._categories=null;this._transactions=null;
+    const before=await this.getWallets();
+    const plan=planGlobalDelete(await this.getLabelBudgets(),before,await this.getCategoryCatalog(),input);
+    if(input.execute!==true)return {status:"dry_run",budget:plan.before};
+    let pushFailed=false;
+    try{
+      const response=await fetch("https://next-api.moneylover.com/api/v1/budget/"+encodeURIComponent(plan.before.id),{method:"DELETE",redirect:"error",headers:{...MobileMoneyloverClient.#appHeaders(this.client,this.token),appversion:"7158","Content-Type":"application/json"},signal:AbortSignal.timeout(this.timeoutMs)});
+      const payload=await response.json();
+      if(!response.ok||payload?.status!==200||payload?.data?.ok!==true)pushFailed=true;
+    }catch{pushFailed=true;}
+    try{
+      const verification=verifyGlobalDelete(await this.getLabelBudgets(),plan);
+      this._accounts=null;this._transactions=null;const bs=x=>x.map(w=>[w._id,String(w.balance)]).sort();
+      const balancesUnchanged=JSON.stringify(bs(before))===JSON.stringify(bs(await this.getWallets()));
+      return {status:verification.verified&&balancesUnchanged?(pushFailed?"verified_after_error":"verified"):"uncertain_not_retried",verification,balancesUnchanged,deletedBudgetId:plan.before.id};
+    }catch{return {status:"uncertain_not_retried",deletedBudgetId:plan.before.id};}
   }
   async createBudget(input) {
     this._accounts=null;this._categories=null;this._transactions=null;

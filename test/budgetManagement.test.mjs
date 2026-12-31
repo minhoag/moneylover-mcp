@@ -114,3 +114,17 @@ test('global POST and PUT use next-api direct JSON with authenticated read-back'
  };
  try{const c=new MobileMoneyloverClient('mock',{client:'mock'});assert.equal((await c.manageLabelBudget(gi,'create')).status,'dry_run');assert.equal(writes.length,0);const created=await c.manageLabelBudget({...gi,execute:true},'create');assert.equal(created.status,'verified');assert.equal(writes[0].method,'POST');assert.equal((await c.manageLabelBudget({...gi,execute:true},'create')).status,'already_exists');assert.equal(writes.length,1);const upd=await c.manageLabelBudget({budgetId:'global-fixture',expected:gi,patch:{amount:'2900000'},execute:true},'update');assert.equal(upd.status,'verified');assert.equal(writes[1].method,'PUT');assert.ok(writes[1].url.endsWith('/global-fixture'));}finally{globalThis.fetch=old;}
 });
+test('global no-spend budget allows exact zero amount but not negative',()=>{
+ const r=planGlobalCreate([],gw,gc,{...gi,amount:'0'});
+ assert.equal(r.body.amount,0);
+ assert.throws(()=>planGlobalCreate([],gw,gc,{...gi,amount:'-1'}),/Invalid/);
+});
+import {planGlobalDelete,verifyGlobalDelete} from '../src/globalBudgetManagement.js';
+test('global deletion uses exact snapshot, preserves all other budget fields',()=>{
+ const row={_id:'gb1',name:'Ăn uống',accounts:[{_id:'w1'},{_id:'w2'}],labels:[{_id:'l1'}],amount:2800000,start_date:'2026-12-28',end_date:'2027-01-27',isRepeat:false,budgetType:1,currencyId:4,isDelete:false};
+ const other={...row,_id:'gb2',name:'Home',labels:[{_id:'l2'}],amount:10000000};
+ const p=planGlobalDelete([row,other],gw,gc,{budgetId:'gb1',expected:gi});
+ assert.equal(verifyGlobalDelete([other],p).verified,true);
+ assert.equal(verifyGlobalDelete([{...other,amount:5}],p).verified,false);
+ assert.throws(()=>planGlobalDelete([row,other],gw,gc,{budgetId:'gb1',expected:{...gi,amount:'1'}}),/changed/);
+});
